@@ -1,0 +1,430 @@
+import express from 'express';
+import cors from 'cors';
+import { fetchFlight, fetchFromRadar } from 'flightradar24-client';
+import fs from 'fs';
+import * as turf from '@turf/turf';
+import * as cheerio from 'cheerio';
+import puppeteer from 'puppeteer-core';
+import { parseSct2File } from './sct2Parser.js';
+import { startSwimConsumer, flightSectorCache, timestampCache } from './swimConsumer.js';
+import { getLiveAtcUrl } from './data/liveatcFeeds.js';
+import { getFaaFrequency, getTraconFrequency } from './data/faaFrequencies.js';
+
+function getChromePath() {
+    const paths = [
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
+    ];
+    for (const p of paths) {
+        if (fs.existsSync(p)) return p;
+    }
+    return null;
+}
+import axios from 'axios';
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+// Start live FAA ingestion
+startSwimConsumer();
+
+// Load Real-World Center Frequencies (VATSpy)
+const centerFrequenciesMap = new Map();
+const sectorFrequencyMap = new Map(); // key: "ZDV_28" -> { name, freq }
+import('https').then(https => {
+    https.get('https://raw.githubusercontent.com/vatsimnetwork/vatspy-data-project/master/VATSpy.dat', (res) => {
+        let data = '';
+        res.on('data', chunk => data += chunk);
+        res.on('end', () => {
+            let parsingATC = false;
+            for (const line of data.split(/\r?\n/)) {
+                if (line.startsWith('[ATC]')) { parsingATC = true; continue; }
+                if (line.startsWith('[')) { parsingATC = false; continue; }
+                if (parsingATC && line.trim()) {
+                    const parts = line.split('|');
+                    // Format: ZAU_14_CTR|124.320|ZAU|14
+                    if (parts.length >= 4 && parts[0].includes('_CTR')) {
+                        const rootIcao = 'K' + parts[2]; // ZAU -> KZAU
+                        const centerCode = parts[2];     // ZAU
+                        const sectorNum = parts[3];      // 14
+                        const freq = parts[1];
+                        const name = parts[0];
+                        
+                        if (!centerFrequenciesMap.has(rootIcao)) centerFrequenciesMap.set(rootIcao, []);
+                        centerFrequenciesMap.get(rootIcao).push({ name, freq, sector: sectorNum });
+
+                        // Sector-level lookup: "ZAU_14" -> { name, freq }
+                        sectorFrequencyMap.set(`${centerCode}_${sectorNum}`, { name, freq });
+                    }
+                }
+            }
+            console.log(`[VATSpy] Loaded ${sectorFrequencyMap.size} sector frequencies across ${centerFrequenciesMap.size} centers`);
+        });
+    });
+});
+
+// Load Inner Subsectors (ZKC Mock for MVP)
+const subSectorsMap = new Map();
+try {
+    const zkcSub = parseSct2File('./data/ZKC.sct2');
+    if (zkcSub) {
+        subSectorsMap.set('KZKC', zkcSub);
+        subSectorsMap.set('ZKC', zkcSub);
+    }
+} catch (e) {
+    console.error('Failed to load subsectors:', e.message);
+}
+
+// Load VATSpy Boundaries
+const boundariesRaw = fs.readFileSync('./data/Boundaries.geojson', 'utf-8');
+const boundaries = JSON.parse(boundariesRaw);
+
+// Fix unclosed rings in VATSpy GeoJSON
+for (const feature of boundaries.features) {
+    if (feature.geometry && feature.geometry.type === 'Polygon') {
+        feature.geometry.coordinates.forEach(ring => {
+            if (ring.length > 0) {
+                const first = ring[0];
+                const last = ring[ring.length - 1];
+                if (first[0] !== last[0] || first[1] !== last[1]) {
+                    ring.push([...first]);
+                }
+            }
+        });
+    } else if (feature.geometry && feature.geometry.type === 'MultiPolygon') {
+        feature.geometry.coordinates.forEach(poly => {
+            poly.forEach(ring => {
+                if (ring.length > 0) {
+                    const first = ring[0];
+                    const last = ring[ring.length - 1];
+                    if (first[0] !== last[0] || first[1] !== last[1]) {
+                        ring.push([...first]);
+                    }
+                }
+            });
+        });
+    }
+}
+
+app.get('/api/track', async (req, res) => {
+    try {
+        const { flight } = req.query;
+        if (!flight) {
+            return res.status(400).json({ error: 'Flight number is required (e.g. UA123)' });
+        }
+
+        // 1. Fetch flight data
+        // Swap broken library for direct API boundary sweeps to guarantee US coverage
+        const getRaw = async (n, s, w, e) => {
+            try {
+                const res = await axios.get(`https://data-cloud.flightradar24.com/zones/fcgi/feed.js?bounds=${n},${s},${w},${e}&faa=1&satellite=1&mlat=1&flarm=1&adsb=1&gnd=1&air=1&vehicles=0&estimated=1&maxage=14400&gliders=0&stats=1`, {
+                    headers: { 'User-Agent': 'Mozilla/5.0' }
+                });
+                const j = res.data;
+                const flights = [];
+                for (const key of Object.keys(j)) {
+                    if (key !== 'full_count' && key !== 'version' && key !== 'stats') {
+                        const f = j[key];
+                        flights.push({
+                            id: key,
+                            latitude: f[1],
+                            longitude: f[2],
+                            heading: f[3],
+                            altitude: f[4],
+                            speed: f[5],
+                            callsign: f[16],
+                            origin: f[11],
+                            destination: f[12]
+                        });
+                    }
+                }
+                return flights;
+            } catch (err) { return []; }
+        };
+
+        const [nw, ne, sw, se] = await Promise.all([
+            getRaw(50, 37, -125, -95),
+            getRaw(50, 37, -95, -66),
+            getRaw(37, 24, -125, -95),
+            getRaw(37, 24, -95, -66)
+        ]);
+        
+        const flights = [...nw, ...ne, ...sw, ...se];
+        
+        let targetFlight = flights.find(f => 
+            (f.callsign && f.callsign.toLowerCase().includes(flight.toLowerCase())) || 
+            (f.flight && f.flight.toLowerCase().includes(flight.toLowerCase()))
+        );
+        
+        if (!targetFlight) {
+            return res.status(404).json({ error: `Flight ${flight} not found in the air right now.` });
+        }
+
+        // 2. Identify the ARTCC
+        const { latitude, longitude, altitude, heading, origin, destination } = targetFlight;
+        const pt = turf.point([longitude, latitude]);
+        
+        let currentArtcc = null;
+        for (const feature of boundaries.features) {
+            if (feature.geometry.type === 'Polygon' || feature.geometry.type === 'MultiPolygon') {
+                if (turf.booleanPointInPolygon(pt, feature)) {
+                    currentArtcc = feature;
+                    break;
+                }
+            }
+        }
+
+        // 3. Sub-Sector Check (SWIM Primary, Fallback to sct2 geometry if loaded)
+        let activeSubSector = null;
+        
+        // Check real-time FAA data first
+        const callsign = targetFlight.callsign ? targetFlight.callsign.toUpperCase() : null;
+        if (callsign && flightSectorCache.has(callsign)) {
+            activeSubSector = flightSectorCache.get(callsign);
+        } else if (currentArtcc && currentArtcc.properties.id) {
+            // Fallback manual geometry if FAA hasn't updated yet
+            const innerCollection = subSectorsMap.get(currentArtcc.properties.id);
+            if (innerCollection) {
+                for (const sub of innerCollection.features) {
+                    try {
+                        if (turf.booleanPointInPolygon(pt, sub)) {
+                            activeSubSector = sub.properties.name;
+                            break;
+                        }
+                    } catch(e) {}
+                }
+            }
+        }
+
+        // 4. Construct LiveATC Query
+        // For US Centers (e.g. KZAU), LiveATC usually indexes them by the 3-letter code (e.g. ZAU).
+        let icaoId = currentArtcc ? currentArtcc.properties.id : null;
+        if (icaoId && icaoId.length === 4 && icaoId.startsWith('KZ')) {
+            icaoId = icaoId.substring(1); // 'KZAU' -> 'ZAU'
+        }
+        
+        let liveAtcLink = icaoId ? `https://www.liveatc.net/search/?icao=${icaoId}` : null;
+        
+        let scrapedFeeds = [];
+        if (liveAtcLink) {
+            let browser;
+            try {
+                const chromePath = getChromePath();
+                if (chromePath) {
+                    browser = await puppeteer.launch({
+                        executablePath: chromePath,
+                        headless: 'new',
+                        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-blink-features=AutomationControlled']
+                    });
+                    const page = await browser.newPage();
+                    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+                    await page.goto(liveAtcLink, { waitUntil: 'domcontentloaded', timeout: 30000 });
+                    await new Promise(r => setTimeout(r, 2000)); // allow cloudflare buffer
+                    const content = await page.content();
+                    await browser.close();
+
+                    const $ = cheerio.load(content);
+                    $('table tr').each((i, el) => {
+                        const htmlContent = $(el).html() || '';
+                        if (htmlContent.includes('/play/')) {
+                            const title = $(el).find('td:nth-child(1)').text().replace(/\s+/g, ' ').trim();
+                            const listenHref = $(el).find('a[href^="/play/"]').first().attr('href');
+                            
+                            if (title && listenHref && icaoId && title.toUpperCase().includes(icaoId.toUpperCase())) {
+                                scrapedFeeds.push({
+                                    title: title,
+                                    listenUrl: `https://www.liveatc.net${listenHref}`
+                                });
+                            }
+                        }
+                    });
+                }
+            } catch (err) {
+                console.error("Puppeteer Scrape Error: ", err.message);
+                if (browser) await browser.close();
+            }
+        }
+
+        let phase = 'Enroute Center';
+        let suggestedLink = liveAtcLink;
+        let traconInfo = null;
+
+        if (altitude < 18000) {
+            if (altitude < 5000) {
+                phase = 'Tower / Ground';
+            } else if (altitude < 12000) {
+                phase = 'Departure / Approach Control';
+            } else {
+                phase = 'Transitioning (Climb/Descent)';
+            }
+            // Determine if closer to origin or destination to pick the right TRACON
+            // Simple heuristic: if we have both, check which airport's TRACON we need
+            // For now surface both so the user can identify the relevant one
+            const originTracon = origin ? getTraconFrequency('K' + origin) || getTraconFrequency(origin) : null;
+            const destTracon = destination ? getTraconFrequency('K' + destination) || getTraconFrequency(destination) : null;
+            traconInfo = { origin: originTracon, destination: destTracon };
+        }
+
+        const matchedLiveAtcUrl = getLiveAtcUrl(
+            activeSubSector,
+            currentArtcc ? currentArtcc.properties.id : null
+        );
+
+        // Frequency lookup: FAA hardcoded table first, VATSpy as fallback
+        let sectorFrequency = null;
+        if (activeSubSector) {
+            sectorFrequency = getFaaFrequency(activeSubSector);
+            if (!sectorFrequency) {
+                const sfMatch = activeSubSector.match(/^([A-Z]{3})\s+Sector\s+(\d+)/i);
+                if (sfMatch) {
+                    const sfKey = `${sfMatch[1].toUpperCase()}_${sfMatch[2]}`;
+                    sectorFrequency = sectorFrequencyMap.get(sfKey) || null;
+                }
+            }
+        }
+
+        res.json({
+            flight: targetFlight,
+            atc: {
+                phase,
+                artcc: currentArtcc ? currentArtcc.properties : null,
+                activeSubSector: activeSubSector,
+                sectorTimestamp: callsign ? timestampCache.get(callsign) || null : null,
+                sectorFrequency,
+                traconInfo,
+                matchedLiveAtcUrl,
+                fallbackFrequencies: currentArtcc && !activeSubSector ? centerFrequenciesMap.get(currentArtcc.properties.id) : null,
+                suggestedLiveAtcSearch: suggestedLink,
+                originSearch: origin ? `https://www.liveatc.net/search/?icao=${origin}` : null,
+                destinationSearch: destination ? `https://www.liveatc.net/search/?icao=${destination}` : null,
+                feeds: scrapedFeeds
+            }
+        });
+
+    } catch (e) {
+        console.error(e);
+        res.status(500).json({ error: e.message });
+    }
+});
+app.post('/api/search', async (req, res) => {
+    try {
+        const { origin, destination, airline } = req.body;
+        
+        if (!origin && !destination && !airline) {
+            return res.status(400).json({ error: 'Please provide at least one search criteria (origin, destination, or airline).' });
+        }
+
+        const getRaw = async (n, s, w, e) => {
+            try {
+                const res = await axios.get(`https://data-cloud.flightradar24.com/zones/fcgi/feed.js?bounds=${n},${s},${w},${e}&faa=1&satellite=1&mlat=1&flarm=1&adsb=1&gnd=0&air=1&vehicles=0&estimated=1&maxage=14400&gliders=0&stats=1`, {
+                    headers: { 'User-Agent': 'Mozilla/5.0' }
+                });
+                const j = res.data;
+                const flights = [];
+                for (const key of Object.keys(j)) {
+                    if (key !== 'full_count' && key !== 'version' && key !== 'stats') {
+                        const f = j[key];
+                        flights.push({
+                            id: key,
+                            latitude: f[1],
+                            longitude: f[2],
+                            heading: f[3],
+                            altitude: f[4],
+                            speed: f[5],
+                            aircraft: f[8],
+                            callsign: f[16] || f[13],
+                            origin: f[11],
+                            destination: f[12]
+                        });
+                    }
+                }
+                return flights;
+            } catch (err) { return []; }
+        };
+
+        const [nw, ne, sw, se] = await Promise.all([
+            getRaw(50, 37, -125, -95),
+            getRaw(50, 37, -95, -66),
+            getRaw(37, 24, -125, -95),
+            getRaw(37, 24, -95, -66)
+        ]);
+        
+        const allFlights = [...nw, ...ne, ...sw, ...se];
+        
+        const matchingFlights = allFlights.filter(f => {
+            if (origin && origin.trim() !== '') {
+                if (!f.origin || !f.origin.toUpperCase().includes(origin.toUpperCase())) return false;
+            }
+            if (destination && destination.trim() !== '') {
+                if (!f.destination || !f.destination.toUpperCase().includes(destination.toUpperCase())) return false;
+            }
+            if (airline && airline.trim() !== '') {
+                if (!f.callsign || !f.callsign.toUpperCase().startsWith(airline.toUpperCase())) return false;
+            }
+            return true;
+        });
+
+        // Filter out flights on the ground (altitude near 0) if desired, but let's keep all for now
+        res.json({ flights: matchingFlights });
+    } catch (e) {
+        console.error(e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+import { latestSwimEvents } from './swimConsumer.js';
+app.get('/api/data', (req, res) => {
+    let html = `
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>SWIM Raw Data Stream</title>
+        <style>
+            body { font-family: -apple-system, sans-serif; background: #0f172a; color: #f8fafc; padding: 20px; }
+            h1 { color: #38bdf8; }
+            table { width: 100%; border-collapse: collapse; margin-top: 20px; font-family: monospace; font-size: 14px; }
+            th, td { padding: 12px; text-align: left; border-bottom: 1px solid #334155; }
+            th { background: #1e293b; color: #fbbf24; font-weight: bold; }
+            tr:hover { background: #1e293b; }
+            .raw-xml { color: #9ca3af; font-size: 12px; max-width: 400px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: inline-block; }
+            .stats { background: #1e293b; padding: 15px; border-radius: 8px; border-left: 4px solid #10b981; display: inline-block; }
+            .callsign { color: #38bdf8; font-weight: bold; }
+        </style>
+    </head>
+    <body>
+        <h1>Raw SWIM Data Stream</h1>
+        <div class="stats">
+            <strong>Active Sector Maps in Cache:</strong> ${flightSectorCache.size} Flights
+        </div>
+        <table>
+            <thead>
+                <tr>
+                    <th>Timestamp (Local)</th>
+                    <th>Callsign</th>
+                    <th>Sector Assignment</th>
+                    <th>Raw XML Tag Fragment</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${latestSwimEvents.map(ev => `
+                    <tr>
+                        <td>${new Date(ev.timestamp).toLocaleTimeString()}</td>
+                        <td class="callsign">${ev.callsign}</td>
+                        <td>${ev.sector}</td>
+                        <td><span class="raw-xml">${ev.rawTags.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</span></td>
+                    </tr>
+                `).join('')}
+            </tbody>
+        </table>
+    </body>
+    </html>
+    `;
+    res.send(html);
+});
+
+const PORT = 3001;
+app.listen(PORT, () => {
+    console.log(`Backend listening on port ${PORT}`);
+});

@@ -1,0 +1,235 @@
+import FlightMap from './FlightMap';
+
+export default function LiveRouteDashboard({ data, sectorHistory, countdown, fetchedAt, onClear, onRefresh }) {
+    if (!data) return null;
+
+    const { flight, atc } = data;
+
+    return (
+      <div style={{ maxWidth: '860px', margin: '20px auto' }}>
+
+        {/* Header */}
+        <div className="glass-panel" style={{ marginBottom: '16px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <h2 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <span className="live-indicator"></span>
+              Flight {flight.callsign || flight.flight}
+            </h2>
+            <div style={{ display: 'flex', gap: '15px', alignItems: 'center' }}>
+              <span style={{ fontSize: '0.8rem', color: '#6b7280' }}>
+                Auto-refresh in <span style={{ color: '#10b981', fontWeight: 'bold' }}>{countdown}s</span>
+              </span>
+              {onRefresh && (
+                <button onClick={onRefresh} style={{ background: 'transparent', border: 'none', color: '#10b981', cursor: 'pointer', fontWeight: 'bold', fontSize: '0.9rem' }}>
+                  🔄 Refresh Now
+                </button>
+              )}
+              <button onClick={onClear} style={{ background: 'transparent', border: 'none', color: '#fff', cursor: 'pointer', opacity: 0.7 }}>
+                ✕ Close Track
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Radar Map */}
+        <FlightMap flight={flight} artccName={atc.artcc?.name} />
+
+        {/* Flight Stats */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '16px' }}>
+          <div className="glass-panel">
+            <p style={{ margin: '0 0 5px 0', fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Status / Aircraft</p>
+            <p style={{ margin: 0, fontWeight: 600 }}>{flight.aircraft || 'Unknown'} — {flight.altitude?.toLocaleString()} ft</p>
+            <p style={{ margin: '5px 0 0 0', fontSize: '0.9rem' }}>{flight.speed} kts · Heading {flight.heading}°</p>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginTop: '5px' }}>
+              <p style={{ margin: 0, fontSize: '0.8rem', color: '#9ca3af' }}>GPS: {flight.latitude?.toFixed(4)}, {flight.longitude?.toFixed(4)}</p>
+              <p style={{ margin: 0, fontSize: '0.75rem', color: '#6b7280' }}>Synced: {fetchedAt}</p>
+            </div>
+          </div>
+          <div className="glass-panel">
+            <p style={{ margin: '0 0 5px 0', fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Route</p>
+            <p style={{ margin: 0, fontWeight: 600, fontSize: '1.1rem' }}>{flight.origin || 'N/A'} → {flight.destination || 'N/A'}</p>
+            {(atc.originSearch || atc.destinationSearch) && atc.phase !== 'Enroute Center' && (
+              <div style={{ marginTop: '10px', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                {atc.originSearch && <a href={atc.originSearch} target="_blank" rel="noreferrer" style={{ color: 'var(--accent-color)', textDecoration: 'none', fontSize: '0.85rem' }}>📡 Departure ({flight.origin})</a>}
+                {atc.destinationSearch && <a href={atc.destinationSearch} target="_blank" rel="noreferrer" style={{ color: 'var(--accent-color)', textDecoration: 'none', fontSize: '0.85rem' }}>📡 Arrival ({flight.destination})</a>}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* ATC Panel */}
+        <div className="glass-panel" style={{ marginBottom: '16px' }}>
+          <h3 style={{ marginTop: 0, color: 'var(--accent-color)' }}>Current ATC Communication</h3>
+
+          <div style={{ background: 'rgba(59, 130, 246, 0.08)', borderLeft: '4px solid var(--accent-color)', padding: '15px 20px', borderRadius: '4px' }}>
+
+            {/* Phase + SWIM Rx */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+              <h4 style={{ margin: 0, fontSize: '1.1rem' }}>Phase: {atc.phase}</h4>
+              {atc.sectorTimestamp && (
+                <span style={{ fontSize: '0.8rem', color: '#fbbf24', fontWeight: 'bold' }}>
+                  SWIM Last Rx: {new Date(atc.sectorTimestamp).toLocaleTimeString()}
+                </span>
+              )}
+            </div>
+
+            {/* Active Sector + Listen Live + Frequency */}
+            {atc.artcc ? (
+              <div style={{ marginBottom: '12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                  <p style={{ margin: 0 }}>
+                    <strong>Active Sector:</strong>{' '}
+                    {atc.activeSubSector
+                      ? <span style={{ color: '#fbbf24', fontWeight: 'bold' }}>{atc.activeSubSector} ({atc.artcc.id})</span>
+                      : <>{atc.artcc.name} ({atc.artcc.id})</>
+                    }
+                  </p>
+                  {atc.matchedLiveAtcUrl && (
+                    <a
+                      href={atc.matchedLiveAtcUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{
+                        display: 'inline-flex', alignItems: 'center', gap: '6px',
+                        background: '#10b981', color: '#fff', fontWeight: 'bold',
+                        padding: '4px 12px', borderRadius: '20px', fontSize: '0.82rem',
+                        textDecoration: 'none', whiteSpace: 'nowrap',
+                        boxShadow: '0 0 10px rgba(16,185,129,0.4)'
+                      }}
+                    >
+                      🎧 Listen Live
+                    </a>
+                  )}
+                </div>
+
+                {/* Specific frequency if known */}
+                {atc.sectorFrequency && (
+                  <div style={{ marginTop: '8px', display: 'inline-flex', alignItems: 'center', gap: '8px', background: 'rgba(251,191,36,0.1)', border: '1px solid rgba(251,191,36,0.3)', borderRadius: '6px', padding: '4px 10px' }}>
+                    <span style={{ fontSize: '0.8rem', color: '#9ca3af' }}>Freq:</span>
+                    <span style={{ color: '#fbbf24', fontWeight: 'bold', fontFamily: 'monospace', fontSize: '1rem' }}>{atc.sectorFrequency.freq} MHz</span>
+                    <span style={{ fontSize: '0.75rem', color: '#6b7280' }}>({atc.sectorFrequency.name})</span>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p style={{ margin: '0 0 12px 0' }}><strong>Active Sector:</strong> Oceanic / Uncharted</p>
+            )}
+
+            {/* TRACON frequencies during departure/arrival phases */}
+            {atc.traconInfo && (atc.traconInfo.origin || atc.traconInfo.destination) && (
+              <div style={{ background: 'rgba(16,185,129,0.07)', border: '1px solid rgba(16,185,129,0.25)', borderRadius: '6px', padding: '12px', marginTop: '10px' }}>
+                <p style={{ margin: '0 0 10px 0', fontSize: '0.85rem', color: '#10b981', fontWeight: 'bold' }}>
+                  📡 {atc.phase} — Radio Frequencies
+                </p>
+                <div style={{ display: 'grid', gridTemplateColumns: atc.traconInfo.origin && atc.traconInfo.destination ? '1fr 1fr' : '1fr', gap: '12px' }}>
+                  {atc.traconInfo.origin && (
+                    <div>
+                      <p style={{ margin: '0 0 6px 0', fontSize: '0.75rem', color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                        Departure ({flight.origin})
+                      </p>
+                      {[
+                        { label: 'Tower', freq: atc.traconInfo.origin.tower },
+                        { label: 'Departure', freq: atc.traconInfo.origin.departure },
+                        { label: 'Approach', freq: atc.traconInfo.origin.approach },
+                      ].map(({ label, freq }) => (
+                        <div key={label} style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                          <span style={{ fontSize: '0.8rem', color: '#9ca3af' }}>{label}</span>
+                          <span style={{ fontFamily: 'monospace', fontSize: '0.85rem', color: '#fbbf24', fontWeight: 'bold' }}>{freq} MHz</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {atc.traconInfo.destination && (
+                    <div>
+                      <p style={{ margin: '0 0 6px 0', fontSize: '0.75rem', color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                        Arrival ({flight.destination})
+                      </p>
+                      {[
+                        { label: 'Approach', freq: atc.traconInfo.destination.approach },
+                        { label: 'Tower', freq: atc.traconInfo.destination.tower },
+                        { label: 'Departure', freq: atc.traconInfo.destination.departure },
+                      ].map(({ label, freq }) => (
+                        <div key={label} style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                          <span style={{ fontSize: '0.8rem', color: '#9ca3af' }}>{label}</span>
+                          <span style={{ fontFamily: 'monospace', fontSize: '0.85rem', color: '#fbbf24', fontWeight: 'bold' }}>{freq} MHz</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Fallback frequencies while awaiting SWIM */}
+            {!atc.activeSubSector && !atc.traconInfo && atc.fallbackFrequencies && (
+              <div style={{ background: 'rgba(0,0,0,0.3)', padding: '12px', borderRadius: '4px', marginTop: '8px' }}>
+                <p style={{ margin: '0 0 8px 0', fontSize: '0.85rem', color: '#fbbf24', fontWeight: 'bold' }}>⚠️ Waiting for FAA assignment sync...</p>
+                <p style={{ margin: '0 0 8px 0', fontSize: '0.8rem', color: '#ccc' }}>Cross-reference these known sub-sector frequencies:</p>
+                <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                  {atc.fallbackFrequencies.slice(0, 10).map((f, i) => (
+                    <li key={i} style={{ fontSize: '0.8rem', border: '1px solid rgba(255,255,255,0.1)', padding: '3px 8px', borderRadius: '3px' }}>
+                      {f.name}: <strong>{f.freq}</strong>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* Scraped feeds */}
+            {atc.feeds && atc.feeds.length > 0 && (
+              <div style={{ marginTop: '16px' }}>
+                <h5 style={{ margin: '0 0 8px 0', fontSize: '0.9rem', color: '#fff' }}>Available Specific Sector Feeds:</h5>
+                <ul style={{ listStyle: 'none', padding: 0, margin: 0, maxHeight: '200px', overflowY: 'auto', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '4px' }}>
+                  {atc.feeds.map((feed, index) => (
+                    <li key={index} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)', background: 'rgba(0,0,0,0.2)', padding: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ fontSize: '0.85rem', color: '#ccc', marginRight: '10px' }}>{feed.title}</span>
+                      <a href={feed.listenUrl} target="_blank" rel="noreferrer" className="btn-primary" style={{ padding: '4px 12px', fontSize: '0.8rem', textDecoration: 'none', backgroundColor: '#3b82f6', flexShrink: 0 }}>▶ Listen</a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Sector Handoff History */}
+        {sectorHistory && sectorHistory.length > 0 && (
+          <div className="glass-panel">
+            <h3 style={{ marginTop: 0, color: 'var(--accent-color)', marginBottom: '12px' }}>Sector Handoff Log</h3>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0' }}>
+              {sectorHistory.map((entry, i) => (
+                <div key={i} style={{
+                  display: 'flex', alignItems: 'center', gap: '12px',
+                  padding: '10px 0',
+                  borderBottom: i < sectorHistory.length - 1 ? '1px solid rgba(255,255,255,0.06)' : 'none',
+                  opacity: i === 0 ? 1 : 0.65
+                }}>
+                  <div style={{ width: '10px', height: '10px', borderRadius: '50%', background: i === 0 ? '#10b981' : '#4b5563', flexShrink: 0 }}></div>
+                  <span style={{ fontWeight: i === 0 ? 'bold' : 'normal', color: i === 0 ? '#fbbf24' : '#9ca3af', fontFamily: 'monospace' }}>
+                    {entry.sector}
+                  </span>
+                  {entry.frequency && (
+                    <span style={{
+                      fontSize: '0.75rem',
+                      fontFamily: 'monospace',
+                      color: i === 0 ? '#fbbf24' : '#9ca3af',
+                      background: 'rgba(251,191,36,0.1)',
+                      border: '1px solid rgba(251,191,36,0.25)',
+                      borderRadius: '4px',
+                      padding: '2px 6px'
+                    }}>
+                      {entry.frequency.freq} MHz
+                      {entry.frequency.name ? ` · ${entry.frequency.name}` : ''}
+                    </span>
+                  )}
+                  <span style={{ fontSize: '0.75rem', color: '#6b7280', marginLeft: 'auto' }}>
+                    {new Date(entry.timestamp).toLocaleTimeString()}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+}

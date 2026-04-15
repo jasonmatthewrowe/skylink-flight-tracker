@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Environment variables (never commit real credentials)
+.env
+!.env.template
+
+# Build output
+dist/
+build/
+.vite/
+
+# Logs
+*.log
+*.err
+backend/raw.log
+backend/raw_dump*.txt
+
+# Bundled JRE (large binary, not source code)
+backend/jre11/
+
+# Flight data cache (runtime state, not source)
+backend/data/flightCache.json
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
