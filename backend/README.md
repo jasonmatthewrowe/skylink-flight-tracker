@@ -1,48 +1,57 @@
-# Consumer JumpStart
-This is a simple JMS Consumer that allows for testing the connection to SCDS.
-It is not intended to be used for a real world application.
-The JumpStart allows you to log the message rate metrics and/or messages to the console.
+# SkyLink Backend
 
-### Configuration Options
-The following configuration options will be provided when you create a subscription:
-- **providerUrl**: url of the message broker including the port (e.g. tcps://hostname:55443)
-- **queue**: the name of the queue to connect to receive data
-- **connectionFactory**: the connection factory used for connecting which contains specific configuration parameters defined by an administrator
-- **username**: the connection username for authentication
-- **password**: the connection password for authentication
-- **vpn**: the message vpn to connect to on the broker
-- **metrics** (Optional): log message rate metrics to the console and defaults to `true`. Set it to `false` for disabling metrics.
-- **output** (Optional): log messages to a specific output and defaults to `com.harris.cinnato.outputs.NoopOutput`.
-- **headers** (Optional): includes message property values in the header and defaults to `false`. Set it to `true` for including headers.
+Express API + FAA SWIM consumer. Serves the client and brokers data between Flightradar24, VATSpy, the FAA SWIM feed, and LiveATC.
 
-#### Builtin Output Types
-- **com.harris.cinnato.outputs.NoopOutput**: does not output message
-- **com.harris.cinnato.outputs.StdoutOutput**: outputs the messages to standard out
-- **com.harris.cinnato.outputs.FileOutput**: outputs the messages to a single rotating file log located in `./log/messages.log`
-- **com.harris.cinnato.outputs.MessageFileOutput**: outputs each message to a separate file located in `./log/`
+## Run
 
-### Running with CLI options
 ```
-./bin/run -DproviderUrl=url -Dqueue=queue -DconnectionFactory=factory -Dusername=user -Dpassword=pass -Dvpn=vpn
+node server.js        # starts Express on :3001
 ```
 
-### Running with config file
+On first run, fetch the bundled JRE used by the SWIM consumer:
+
 ```
-./bin/run -Dconfig.file=path/to/config-file
+node downloadJre.js
 ```
 
-Config File Example (application.conf)
-```
-providerUrl:
-queue:
-connectionFactory:
-username:
-password:
-vpn:
-metrics:false
-output:com.harris.cinnato.outputs.FileOutput
-json:true
-```
+## Endpoints
 
-### Create a new output
-Extend the `com.harris.cinnato.outputs.Output` class and implement a `output(String message)` function.  When launching the JumpStart kit pass in new class `-Doutput=com.harris.cinnato.outputs.<NewClass>`
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET  | `/api/track?flight=UA123` | Position + ARTCC + sub-sector + frequency + matched LiveATC feeds |
+| POST | `/api/search` | Filter live traffic by `origin` / `destination` / `airline` |
+| GET  | `/api/data` | HTML view of the in-memory SWIM event stream |
+
+## Data sources
+
+- **Flightradar24** — position/callsign via zone `feed.js` bounds sweeps (4 quadrants covering CONUS)
+- **VATSpy** ([`data/Boundaries.geojson`](data/Boundaries.geojson)) — ARTCC boundary polygons; rings auto-closed on load
+- **VATSpy.dat** — per-sector ATC frequencies, fetched on startup
+- **FAA SWIM** — real-time sector assignments via [`swimConsumer.js`](swimConsumer.js) (backed by the Java JMS consumer in [`src/main/java`](src/main/java)) feeding `flightSectorCache`
+- **sct2 sector geometry** ([`data/ZKC.sct2`](data/ZKC.sct2), [`data/ZLA.sct2`](data/ZLA.sct2)) — parsed by [`sct2Parser.js`](sct2Parser.js) as geometry fallback when SWIM is cold
+- **FAA / TRACON tables** ([`data/faaFrequencies.js`](data/faaFrequencies.js)) — hardcoded frequency lookups
+- **LiveATC** ([`data/liveatcFeeds.js`](data/liveatcFeeds.js) + puppeteer scrape) — resolves the audio stream for the active sector or airport
+
+## Phase heuristic
+
+`altitude < 5000`  → Tower / Ground  
+`altitude < 12000` → Departure / Approach  
+`altitude < 18000` → Transitioning  
+otherwise          → Enroute Center
+
+## Configuration
+
+Copy [`.env.template`](.env.template) → `.env` and fill in SWIM credentials before starting the consumer.
+
+## Layout
+
+```
+server.js                 Express app + API routes
+swimConsumer.js           FAA SWIM ingest → flightSectorCache
+sct2Parser.js             sct2 sector file parser
+fetchAeroNav.js           FAA chart helpers
+data/                     Boundaries, sct2 files, frequency tables
+src/main/java/...         Java JMS/AMQP consumer used by swimConsumer
+bin/run, bin/run.bat      launch scripts for the Java consumer
+downloadJre.js            one-time JRE fetch
+```

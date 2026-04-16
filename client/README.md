@@ -1,16 +1,23 @@
-# React + Vite
+# SkyLink Client
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+React + Vite + Leaflet frontend for SkyLink. Talks to the backend at `http://localhost:3001`.
 
-Currently, two official plugins are available:
+## Run
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+```
+npm install
+npm run dev        # http://localhost:5173
+npm run build
+npm run lint
+```
 
-## React Compiler
+## Components
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+- [`App.jsx`](src/App.jsx) — search state, 60s auto-refresh, sector-change notifications, sector history
+- [`FlightSearch`](src/components/FlightSearch.jsx) — by flight number, or by origin/destination/airline
+- [`LiveRouteDashboard`](src/components/LiveRouteDashboard.jsx) — ATC phase, active sector, frequency, LiveATC links
+- [`FlightMap`](src/components/FlightMap.jsx) — Leaflet position + ARTCC overlay
 
-## Expanding the ESLint configuration
+## Notifications
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+The app requests browser notification permission on load and fires a toast on sector handoffs.

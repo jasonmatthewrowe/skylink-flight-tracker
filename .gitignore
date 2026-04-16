@@ -18,6 +18,7 @@ backend/raw_dump*.txt
 
 # Bundled JRE (large binary, not source code)
 backend/jre11/
+backend/jre11.zip
 
 # Flight data cache (runtime state, not source)
 backend/data/flightCache.json
@@ -27,3 +28,4 @@ backend/data/flightCache.json
 Thumbs.db
 .vscode/
 .idea/
+.claude/
