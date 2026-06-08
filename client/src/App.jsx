@@ -47,7 +47,7 @@ function App() {
     }
 
     try {
-      const response = await fetch(`http://localhost:3001/api/track?flight=${encodeURIComponent(flightNum)}`);
+      const response = await fetch(`/api/track?flight=${encodeURIComponent(flightNum)}`);
       const data = await response.json();
 
       if (!response.ok) throw new Error(data.error || 'Failed to fetch flight data');
@@ -129,7 +129,7 @@ function App() {
     stopAutoRefresh();
 
     try {
-      const response = await fetch(`http://localhost:3001/api/search`, {
+      const response = await fetch(`/api/search`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ origin, destination, airline })
