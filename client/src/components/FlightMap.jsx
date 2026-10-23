@@ -45,9 +45,12 @@ export default function FlightMap({ flight, artccName }) {
                 zoomControl={true}
                 attributionControl={true}
             >
+                {/* Esri dark canvas — keyless. CARTO basemaps now return an
+                    "API KEY REQUIRED" placeholder tile instead of a 4xx. */}
                 <TileLayer
-                    url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-                    attribution='&copy; <a href="https://carto.com/">CARTO</a>'
+                    url="https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"
+                    attribution='&copy; <a href="https://www.esri.com/">Esri</a>'
+                    maxZoom={16}
                 />
                 <MapUpdater lat={latitude} lon={longitude} />
                 <Marker position={[latitude, longitude]} icon={planeIcon(heading || 0)}>

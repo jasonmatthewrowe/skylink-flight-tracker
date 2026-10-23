@@ -34,7 +34,12 @@ startSwimConsumer();
 const centerFrequenciesMap = new Map();
 const sectorFrequencyMap = new Map(); // key: "ZDV_28" -> { name, freq }
 import('https').then(https => {
-    https.get('https://raw.githubusercontent.com/vatsimnetwork/vatspy-data-project/master/VATSpy.dat', (res) => {
+    const req = https.get('https://raw.githubusercontent.com/vatsimnetwork/vatspy-data-project/master/VATSpy.dat', (res) => {
+        if (res.statusCode !== 200) {
+            console.error(`[VATSpy] Download failed: HTTP ${res.statusCode} - sector frequencies unavailable`);
+            res.resume();
+            return;
+        }
         let data = '';
         res.on('data', chunk => data += chunk);
         res.on('end', () => {
@@ -60,8 +65,19 @@ import('https').then(https => {
                     }
                 }
             }
-            console.log(`[VATSpy] Loaded ${sectorFrequencyMap.size} sector frequencies across ${centerFrequenciesMap.size} centers`);
+            if (sectorFrequencyMap.size === 0) {
+                // VATSpy.dat dropped its [ATC] section upstream; the file now only
+                // carries [Airports] [Countries] [FIRs] [IDL] [UIRs]. Sector
+                // frequencies fall back to data/faaFrequencies.js, which is partial.
+                console.warn('[VATSpy] No [ATC] section in VATSpy.dat - upstream format changed.');
+                console.warn('[VATSpy] Sector frequencies now come only from data/faaFrequencies.js (partial coverage).');
+            } else {
+                console.log(`[VATSpy] Loaded ${sectorFrequencyMap.size} sector frequencies across ${centerFrequenciesMap.size} centers`);
+            }
         });
+    });
+    req.on('error', (e) => {
+        console.error(`[VATSpy] Download error: ${e.message} - sector frequencies unavailable`);
     });
 });
 

@@ -109,7 +109,7 @@ export function startSwimConsumer() {
     const javaBinPath = path.resolve('jre11', 'jdk-11.0.30+7-jre', 'bin');
     
     const args = [
-        `"-DproviderUrl=tcps://ems2.swim.faa.gov:55443"`,
+        `"-DproviderUrl=${process.env.SWIM_CLIENT_URL}"`,
         `"-Dqueue=${process.env.SWIM_QUEUE_NAME}"`,
         `"-DconnectionFactory=${process.env.SWIM_USERNAME.replace('@ops','')}.CF"`,
         `"-Dusername=${process.env.SWIM_USERNAME.replace('@ops','')}"`,
@@ -161,11 +161,7 @@ export function startSwimConsumer() {
                         }
                         
                         // Extract Sector robustly
-                        if (!sector && tagName.includes('controllingsector')) {
-                            const fac = $(el).attr('facilityIdentifier');
-                            const sec = $(el).attr('sectorIdentifier');
-                            if (fac && sec) sector = `${resolveFacility(fac)} Sector ${sec}`;
-                        } else if (!sector && (tagName.includes('acceptingunit') || tagName.includes('controllingunit') || tagName.includes('receivingunit') || tagName.includes('transferringunit'))) {
+                        if (!sector && (tagName.includes('acceptingunit') || tagName.includes('controllingunit') || tagName.includes('receivingunit') || tagName.includes('transferringunit'))) {
                             const fac = $(el).attr('unitIdentifier');
                             const sec = $(el).attr('sectorIdentifier');
                             if (fac && sec) sector = `${resolveFacility(fac)} Sector ${sec}`;
@@ -201,14 +197,50 @@ export function startSwimConsumer() {
         }
     });
 
+    // The broker reports auth failures on stderr. Swallowing everything that
+    // isn't a success message hid an expired subscription (401) for six months,
+    // so surface anything that looks like a real failure.
+    let authFailed = false;
+
     child.stderr.on('data', (data) => {
         const errStr = data.toString();
+
         if (errStr.includes('Connected to host')) {
             console.log('Connected to FAA SWIM TIBCO Broker successfully!');
+            return;
+        }
+
+        // 401 means the credentials/subscription are rejected. Retrying cannot
+        // fix that, and the Solace client already retries ~2 billion times.
+        if (/Error Response \(401\)|401: Unauthorized/.test(errStr)) {
+            if (!authFailed) {
+                authFailed = true;
+                console.error(
+                    '\n[SWIM] AUTH FAILED - broker rejected the credentials (401 Unauthorized).\n' +
+                    '[SWIM] Check, in the SWIFT portal (https://portal.swim.faa.gov):\n' +
+                    '[SWIM]   - the Service Access Agreement is signed and not expired\n' +
+                    `[SWIM]   - JMS Connection URL matches SWIM_CLIENT_URL (${process.env.SWIM_CLIENT_URL})\n` +
+                    `[SWIM]   - Connection Username matches SWIM_USERNAME (${process.env.SWIM_USERNAME})\n` +
+                    '[SWIM]   - Connection Password matches SWIM_PASSWORD\n' +
+                    '[SWIM] Not retrying - fix the subscription, then restart.\n'
+                );
+                child.kill();
+            }
+            return;
+        }
+
+        for (const line of errStr.split(/\r?\n/)) {
+            if (/SEVERE|ERROR|Exception|not resolvable|refused/i.test(line)) {
+                console.error(`[SWIM] ${line.trim()}`);
+            }
         }
     });
 
     child.on('close', (code) => {
+        if (authFailed) {
+            console.error('[SWIM] Consumer stopped: authentication failure (see above).');
+            return;
+        }
         console.log(`SWIM Proxy disconnected with code ${code}. Reconnecting...`);
         setTimeout(startSwimConsumer, 5000);
     });
