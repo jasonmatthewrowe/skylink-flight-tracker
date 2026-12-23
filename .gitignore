@@ -36,3 +36,4 @@ backend/data/observatory.db-wal
 backend/data/observatory.db-shm
 backend/data/_nasr/
 backend/data/sectors.geojson
+backend/progress.log
