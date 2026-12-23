@@ -4,11 +4,11 @@ import { fetchFlight, fetchFromRadar } from 'flightradar24-client';
 import fs from 'fs';
 import * as turf from '@turf/turf';
 import * as cheerio from 'cheerio';
-import puppeteer from 'puppeteer-core';
 import { parseSct2File } from './sct2Parser.js';
 import { startSwimConsumer, flightSectorCache, timestampCache } from './swimConsumer.js';
 import { getLiveAtcUrl } from './data/liveatcFeeds.js';
 import { getFaaFrequency, getTraconFrequency } from './data/faaFrequencies.js';
+import { candidateFrequencies } from './data/sectorFrequency.js';
 
 function getChromePath() {
     const paths = [
@@ -223,45 +223,12 @@ app.get('/api/track', async (req, res) => {
         
         let liveAtcLink = icaoId ? `https://www.liveatc.net/search/?icao=${icaoId}` : null;
         
-        let scrapedFeeds = [];
-        if (liveAtcLink) {
-            let browser;
-            try {
-                const chromePath = getChromePath();
-                if (chromePath) {
-                    browser = await puppeteer.launch({
-                        executablePath: chromePath,
-                        headless: 'new',
-                        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-blink-features=AutomationControlled']
-                    });
-                    const page = await browser.newPage();
-                    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
-                    await page.goto(liveAtcLink, { waitUntil: 'domcontentloaded', timeout: 30000 });
-                    await new Promise(r => setTimeout(r, 2000)); // allow cloudflare buffer
-                    const content = await page.content();
-                    await browser.close();
-
-                    const $ = cheerio.load(content);
-                    $('table tr').each((i, el) => {
-                        const htmlContent = $(el).html() || '';
-                        if (htmlContent.includes('/play/')) {
-                            const title = $(el).find('td:nth-child(1)').text().replace(/\s+/g, ' ').trim();
-                            const listenHref = $(el).find('a[href^="/play/"]').first().attr('href');
-                            
-                            if (title && listenHref && icaoId && title.toUpperCase().includes(icaoId.toUpperCase())) {
-                                scrapedFeeds.push({
-                                    title: title,
-                                    listenUrl: `https://www.liveatc.net${listenHref}`
-                                });
-                            }
-                        }
-                    });
-                }
-            } catch (err) {
-                console.error("Puppeteer Scrape Error: ", err.message);
-                if (browser) await browser.close();
-            }
-        }
+        // LiveATC is linked to, never fetched. Their Terms of Use prohibit
+        // scraping, and audio streams may not be used in third-party products.
+        // This previously launched headless Chrome with a spoofed user agent
+        // and AutomationControlled disabled to get past Cloudflare; that was a
+        // TOU violation and has been removed. Users click through to LiveATC.
+        const scrapedFeeds = [];
 
         let phase = 'Enroute Center';
         let suggestedLink = liveAtcLink;
@@ -301,6 +268,26 @@ app.get('/api/track', async (req, res) => {
             }
         }
 
+        // NASR has no sector->frequency mapping, so when the curated table
+        // misses we offer the nearest same-stratum frequencies for the center
+        // as a ranked shortlist, each with a LiveATC search link to try.
+        let freqCandidates = [];
+        if (!sectorFrequency && activeSubSector && targetFlight) {
+            const fac = (activeSubSector.match(/^([A-Z]{3})/) || [])[1];
+            const band = altitude >= 34000 ? 'SUPER' : altitude >= 24000 ? 'HIGH' : 'LOW';
+            if (fac && targetFlight.latitude != null) {
+                try {
+                    freqCandidates = candidateFrequencies(fac, targetFlight.latitude, targetFlight.longitude, band, 5);
+                } catch (e) { freqCandidates = []; }
+            }
+        }
+
+        // TOU-clean: hand the user a LiveATC search link for the frequency.
+        // Generating a URL is not scraping; nothing is fetched from LiveATC.
+        const liveAtcFreqSearch = sectorFrequency && sectorFrequency.freq
+            ? `https://www.liveatc.net/search/f.php?freq=${encodeURIComponent(sectorFrequency.freq)}`
+            : null;
+
         res.json({
             flight: targetFlight,
             atc: {
@@ -309,6 +296,8 @@ app.get('/api/track', async (req, res) => {
                 activeSubSector: activeSubSector,
                 sectorTimestamp: callsign ? timestampCache.get(callsign) || null : null,
                 sectorFrequency,
+                liveAtcFreqSearch,
+                freqCandidates,
                 traconInfo,
                 matchedLiveAtcUrl,
                 fallbackFrequencies: currentArtcc && !activeSubSector ? centerFrequenciesMap.get(currentArtcc.properties.id) : null,

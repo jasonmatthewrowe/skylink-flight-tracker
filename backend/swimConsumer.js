@@ -3,6 +3,7 @@ import { spawn } from 'child_process';
 import * as cheerio from 'cheerio';
 import path from 'path';
 import fs from 'fs';
+import { recordObservation } from './observatory.js';
 
 // In-memory cache: Maps Flight Callsign to Active Sector String
 export const flightSectorCache = new Map();
@@ -151,6 +152,11 @@ export function startSwimConsumer() {
 
                     let callsignStr = null;
                     let sector = null;
+                    // Raw ids and position, for the observatory. The display
+                    // string above resolves facility aliases; the store wants
+                    // the identifiers SWIM actually emitted.
+                    let rawFacility = null, rawSector = null;
+                    let lat = null, lon = null, altitude = null, posTs = null;
 
                     $('*').each((i, el) => {
                         const tagName = el.name ? el.name.toLowerCase() : '';
@@ -164,10 +170,26 @@ export function startSwimConsumer() {
                         if (!sector && (tagName.includes('acceptingunit') || tagName.includes('controllingunit') || tagName.includes('receivingunit') || tagName.includes('transferringunit'))) {
                             const fac = $(el).attr('unitIdentifier');
                             const sec = $(el).attr('sectorIdentifier');
-                            if (fac && sec) sector = `${resolveFacility(fac)} Sector ${sec}`;
+                            if (fac && sec) { sector = `${resolveFacility(fac)} Sector ${sec}`; rawFacility = fac; rawSector = sec; }
                         } else if (!sector && tagName === 'sector') {
                             const trkSector = $(el).text();
                             if (trkSector && trkSector.trim().length > 0) sector = trkSector.trim();
+                        }
+
+                        // <pos>41.861389 -77.016944</pos> inside the position block
+                        if (lat === null && tagName === 'pos') {
+                            const parts = $(el).text().trim().split(/\s+/).map(Number);
+                            if (parts.length >= 2 && isFinite(parts[0]) && isFinite(parts[1])) {
+                                lat = parts[0]; lon = parts[1];
+                            }
+                        }
+                        if (altitude === null && tagName === 'altitude') {
+                            const a = parseFloat($(el).text());
+                            if (isFinite(a)) altitude = a;
+                        }
+                        if (posTs === null && tagName === 'position') {
+                            const t = $(el).attr('positionTime') || $(el).attr('targetPositionTime');
+                            if (t) { const d = Date.parse(t); if (!isNaN(d)) posTs = d; }
                         }
                     });
 
@@ -190,6 +212,13 @@ export function startSwimConsumer() {
                         });
                         if (latestSwimEvents.length > 200) latestSwimEvents.pop();
                         
+                        // Durable sample for the sector observatory. Only
+                        // messages carrying a position can contribute a shape.
+                        if (lat !== null && rawFacility && rawSector && !isJunkCode(rawFacility)) {
+                            recordObservation({ ts: posTs || Date.now(), callsign: cs,
+                                lat, lon, altitude, facility: rawFacility, sector: rawSector });
+                        }
+
                         console.log(`[SWIM] Updated ${cs} -> Active Sector: ${sector}`);
                     }
                 }
