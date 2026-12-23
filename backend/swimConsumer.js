@@ -197,10 +197,61 @@ export function startSwimConsumer() {
         }
     });
 
-    // The broker reports auth failures on stderr. Swallowing everything that
-    // isn't a success message hid an expired subscription (401) for six months,
-    // so surface anything that looks like a real failure.
-    let authFailed = false;
+    // The broker reports failures on stderr. Swallowing everything that isn't a
+    // success message hid an expired subscription (401) for six months, so
+    // surface anything that looks like a real failure.
+    //
+    // Three failures are fatal: retrying cannot fix them, and the Solace client
+    // already retries ~2^31 times on its own. Each gets its own message, because
+    // telling them apart is what makes them quick to diagnose:
+    //   401 Unauthorized   - credentials/subscription rejected
+    //   503 Queue Shutdown - credentials fine, FAA disabled the queue
+    //   NameNotFound       - credentials fine, queue is not on THIS broker
+    let fatal = null;
+
+    const PORTAL = '[SWIM] Portal: https://portal.swim.faa.gov -> Subscriptions -> <yours> -> DETAILS\n';
+    const CONFIG =
+        `[SWIM]   SWIM_CLIENT_URL  = ${process.env.SWIM_CLIENT_URL}\n` +
+        `[SWIM]   SWIM_USERNAME    = ${process.env.SWIM_USERNAME}\n` +
+        `[SWIM]   SWIM_QUEUE_NAME  = ${process.env.SWIM_QUEUE_NAME}\n`;
+
+    const FATAL = [
+        {
+            name: 'auth-401',
+            match: /Error Response \(401\)|401: Unauthorized/,
+            message:
+                '\n[SWIM] AUTH FAILED - broker rejected the credentials (401 Unauthorized).\n' +
+                PORTAL +
+                '[SWIM] Check the Service Access Agreement is signed and not expired, and that\n' +
+                '[SWIM] Connection Username / Password / JMS Connection URL match this config:\n' +
+                CONFIG
+        },
+        {
+            name: 'queue-shutdown-503',
+            match: /503: Queue Shutdown|Queue Shutdown/,
+            message:
+                '\n[SWIM] QUEUE SHUTDOWN - login succeeded, but FAA has disabled this queue (503).\n' +
+                '[SWIM] Usual cause: the subscription lapsed. FAA disables a subscription that has\n' +
+                '[SWIM] not been connected to for 60 days, and deletes it roughly 30 days later.\n' +
+                PORTAL +
+                '[SWIM] Only FAA can re-enable it: scds@faa.gov, or\n' +
+                '[SWIM] https://support.swim.faa.gov/hc/en-us/requests/new\n' +
+                CONFIG
+        },
+        {
+            name: 'queue-not-found',
+            match: /NameNotFoundException|JNDI lookup of .* failed - not found/,
+            message:
+                '\n[SWIM] QUEUE NOT FOUND ON THIS BROKER - login succeeded, but the queue is not\n' +
+                '[SWIM] here. Each subscription is assigned its own broker (ems1, ems2, ems4, ...).\n' +
+                "[SWIM] A new subscription's queue will NOT resolve on an older one's broker, so\n" +
+                '[SWIM] never carry SWIM_CLIENT_URL over from a previous subscription.\n' +
+                PORTAL +
+                '[SWIM] Copy JMS Connection URL verbatim into SWIM_CLIENT_URL. Current config:\n' +
+                CONFIG +
+                '[SWIM] (A newly approved subscription can also take a few minutes to provision.)\n'
+        }
+    ];
 
     child.stderr.on('data', (data) => {
         const errStr = data.toString();
@@ -210,23 +261,15 @@ export function startSwimConsumer() {
             return;
         }
 
-        // 401 means the credentials/subscription are rejected. Retrying cannot
-        // fix that, and the Solace client already retries ~2 billion times.
-        if (/Error Response \(401\)|401: Unauthorized/.test(errStr)) {
-            if (!authFailed) {
-                authFailed = true;
-                console.error(
-                    '\n[SWIM] AUTH FAILED - broker rejected the credentials (401 Unauthorized).\n' +
-                    '[SWIM] Check, in the SWIFT portal (https://portal.swim.faa.gov):\n' +
-                    '[SWIM]   - the Service Access Agreement is signed and not expired\n' +
-                    `[SWIM]   - JMS Connection URL matches SWIM_CLIENT_URL (${process.env.SWIM_CLIENT_URL})\n` +
-                    `[SWIM]   - Connection Username matches SWIM_USERNAME (${process.env.SWIM_USERNAME})\n` +
-                    '[SWIM]   - Connection Password matches SWIM_PASSWORD\n' +
-                    '[SWIM] Not retrying - fix the subscription, then restart.\n'
-                );
-                child.kill();
+        for (const f of FATAL) {
+            if (f.match.test(errStr)) {
+                if (!fatal) {
+                    fatal = f.name;
+                    console.error(f.message + '[SWIM] Not retrying - fix this, then restart.\n');
+                    child.kill();
+                }
+                return;
             }
-            return;
         }
 
         for (const line of errStr.split(/\r?\n/)) {
@@ -237,8 +280,8 @@ export function startSwimConsumer() {
     });
 
     child.on('close', (code) => {
-        if (authFailed) {
-            console.error('[SWIM] Consumer stopped: authentication failure (see above).');
+        if (fatal) {
+            console.error(`[SWIM] Consumer stopped: ${fatal} (see above). Not reconnecting.`);
             return;
         }
         console.log(`SWIM Proxy disconnected with code ${code}. Reconnecting...`);
