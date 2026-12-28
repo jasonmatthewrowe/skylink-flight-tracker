@@ -24,6 +24,72 @@ import { getPolygon, getCentroid, containsPoint, overlyingCenter } from './secto
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+let TERMINAL = null;
+/**
+ * NASR terminal (approach/departure) frequencies, built by
+ * buildTerminalFrequencies.js from the TWR file. AFF covers ARTCCs only, so
+ * without this every TRACON and approach control has no frequency of its own.
+ */
+function loadTerminal() {
+    if (TERMINAL) return TERMINAL;
+    const p = path.join(__dirname, 'terminalFrequencies.json');
+    TERMINAL = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : [];
+    if (!TERMINAL.length) {
+        console.warn(`[Frequencies] No terminal table at ${p} - run: node buildTerminalFrequencies.js`);
+    }
+    return TERMINAL;
+}
+
+/**
+ * Approach/departure candidates for a terminal sector.
+ *
+ * Ranked by position before identity, deliberately. The facility code SWIM
+ * reports is not NASR's: SWIM says "ATL" where NASR says "A80", and SWIM reuses
+ * "ABA" for sectors near both Mobile AL and Abilene TX. Asking which
+ * transmitters lie inside this sector's observed polygon answers both without a
+ * hand-maintained code map - the ATL polygon contains A80, and each ABA sector
+ * finds its own local approach control. The code match is kept as a second tier
+ * for sectors that sit next to their airport rather than over it.
+ */
+function rankTerminal(facility, lat, lon, limit, polygon) {
+    const scored = [];
+    for (const r of loadTerminal()) {
+        if (EXCLUDED(r.freq)) continue;
+        const insideSector = polygon ? containsPoint(polygon, r.lon, r.lat) : false;
+        const sameFacility = r.facility === facility;
+        if (!insideSector && !sameFacility) continue;
+        scored.push({
+            ...r,
+            insideSector,
+            sameFacility,
+            distanceNm: lat != null && lon != null ? Math.round(nm(lat, lon, r.lat, r.lon)) : null
+        });
+    }
+
+    scored.sort((a, b) => {
+        if (a.insideSector !== b.insideSector) return a.insideSector ? -1 : 1;
+        if (a.sameFacility !== b.sameFacility) return a.sameFacility ? -1 : 1;
+        if (a.distanceNm == null) return 1;
+        if (b.distanceNm == null) return -1;
+        return a.distanceNm - b.distanceNm;
+    });
+
+    const seen = new Set();
+    return scored
+        .filter(r => { if (seen.has(r.freq)) return false; seen.add(r.freq); return true; })
+        .slice(0, limit)
+        .map(r => ({
+            freq: r.freq,
+            site: r.apt || r.facility,
+            stratum: r.use,
+            center: r.facility,
+            distanceNm: r.distanceNm,
+            insideSector: r.insideSector,
+            basis: r.insideSector ? 'terminal-inside-sector' : 'terminal-facility',
+            liveAtcSearch: `https://www.liveatc.net/search/f.php?freq=${r.freq}`
+        }));
+}
+
 let TABLE = null;
 function load() {
     if (TABLE) return TABLE;
@@ -137,6 +203,10 @@ export function candidateFrequenciesForSector(facility, sector, band, limit = 5,
 
     const own = rankCandidates(facility, lat, lon, band, limit, polygon);
     if (own.length) return own;
+
+    // A terminal facility's own approach/departure frequencies, from NASR TWR.
+    const terminal = rankTerminal(facility, lat, lon, limit, polygon);
+    if (terminal.length) return terminal;
 
     // NASR's AFF data is ARTCC-only, so every terminal facility (PCT, N90, SCT,
     // and the ~150 approach controls named after their airport) matches nothing

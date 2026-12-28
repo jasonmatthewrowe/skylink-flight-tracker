@@ -71,32 +71,60 @@ instead of retrying.
 
 ## Known gaps
 
-- **Frequency candidates now reach 95.7% of observed sector-bands** (1,666 of
+- **Frequency candidates now reach 97.0% of observed sector-bands** (1,689 of
   1,741), measured against the committed `sectors.geojson`:
 
   | facility group | polygons | with a candidate |
   |---|---|---|
-  | US ARTCCs | 1,357 | **100%** (82.1% with a transmitter inside the polygon) |
-  | terminal (TRACON, approach) | 310 | **99.7%**, via the overlying ARTCC |
-  | Canadian FIRs (ZYZ, ZUL, ZQM, ZVR, ZWG, ZEG) | 74 | 0% — see below |
+  | US ARTCCs | 1,357 | **100%** (82% with a transmitter inside the polygon) |
+  | terminal (TRACON, approach) | 310 | **100%** |
+  | Canadian FIRs (ZYZ, ZUL, ZQM, ZVR, ZWG, ZEG) | 74 | 30% — see below |
 
-  Terminal facilities used to be a flat 0%: NASR's AFF data is ARTCC-only, so
-  PCT, N90, SCT and the ~150 approach controls named after their airport matched
-  nothing at all. They now fall back to the **overlying ARTCC** — the centre
-  whose observed airspace contains that sector, at the same altitude band. Those
-  candidates carry `basis: overlying-center-*` and a `center` field, and the UI
-  draws them dashed, because they cover the same airspace but are *not* the
-  terminal controller's own frequency. Getting those requires NASR's terminal
-  communications data, which is a separate FAA file.
+  Terminal facilities used to be a flat 0%. NASR's AFF file, which
+  `buildFaaFrequencies.js` reads, covers ARTCCs only, so PCT, N90, SCT and the
+  ~150 approach controls named after their airport matched nothing at all.
+  `buildTerminalFrequencies.js` now reads NASR's **TWR** file as well, giving
+  2,381 geolocated approach/departure frequencies across 194 facilities.
 
-  The fallback deliberately does **not** apply to foreign ARTCCs. Their sectors
-  overlap US centre airspace along the border, so it would hand back Cleveland
-  Centre for a sector over Ontario — an answer that looks right and is not. NAV
-  CANADA frequencies are not in NASR, so an empty list is the honest result.
+  Those are matched **by position, not by identity**, and that is the point: the
+  facility code SWIM reports is not the one FAA data uses. SWIM says `ATL` where
+  NASR says `A80`, and SWIM reuses `ABA` for sectors near both Mobile AL and
+  Abilene TX. Asking which transmitters lie inside a sector's observed polygon
+  answers both without a hand-maintained code map — the ATL polygon does contain
+  A80, and each ABA sector finds its own local approach control. A code match is
+  kept as a second tier for sectors beside their airport rather than over it.
+  Where a candidate's owning facility differs from the sector's own code, the UI
+  shows it beside the frequency.
+
+  The Canadian 30% is entirely border sectors that physically contain a US
+  approach control. That is a real transmitter in that airspace, so it is
+  offered; NAV CANADA's own frequencies are not in NASR at all.
+
+  The last resort, for the 15 polygons that neither tier reaches, is the
+  **overlying ARTCC** — the centre whose observed airspace contains that sector
+  at the same altitude band. Those carry `basis: overlying-center-*` and the UI
+  draws them dashed, because they cover the same airspace but are not that
+  sector's controller. This fallback deliberately does **not** apply to foreign
+  ARTCCs: their sectors overlap US centre airspace along the border, so it would
+  hand back Cleveland Centre for a sector over Ontario — an answer that looks
+  right and is not.
 
   `VATSpy.dat` dropped its `[ATC]` section upstream, so the hand-written table
-  in `backend/data/faaFrequencies.js` (~17% of sectors) is now largely
-  superseded by the NASR containment ranking below.
+  in `backend/data/faaFrequencies.js` (~17% of sectors) is now superseded by the
+  NASR tables.
+
+  Both tables are committed, so a fresh clone works offline. To refresh them
+  after a 28-day cycle, from `backend/`:
+
+  ```
+  node buildFaaFrequencies.js        # ARTCC transmitters   -> artccFrequencies.json
+  node buildTerminalFrequencies.js   # approach/departure   -> terminalFrequencies.json
+  ```
+
+  Both work out the current cycle from the date; pass `--cycle YYYY-MM-DD` to
+  pin one, or `--zip PATH` to parse a zip you already have. Note that Node's
+  `https` does not read proxy environment variables, so behind a proxy, fetch
+  the zip with `curl` and pass `--zip`.
 - `backend/data/ZKC.sct2` is referenced by `server.js` but absent, and
   `ZLA.sct2` is empty, so sct2 sub-sector geometry is effectively unused.
 - **The observatory is one 3.8 h daytime window** (16:00–19:00 UTC). Sectors

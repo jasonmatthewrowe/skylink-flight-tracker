@@ -324,29 +324,37 @@ function NextSectorPanel({ nextSectors, band }) {
             )}
 
             {/* Frequencies to pre-tune, nearest to that sector's own centroid.
-                A terminal sector (TRACON, approach) has no FAA frequency data of
-                its own, so these fall back to the overlying ARTCC. Those are
-                drawn dimmer and dashed, and say so on hover: they cover the same
-                airspace but are not the terminal controller's own frequency. */}
+                A terminal sector (TRACON, approach) gets its own approach and
+                departure frequencies from NASR TWR data. Where even that finds
+                nothing, the last resort is the overlying ARTCC: those cover the
+                same airspace but are not the terminal controller's frequency, so
+                they are drawn dimmer and dashed and say so on hover.
+                The owning facility is appended whenever it differs from the
+                sector's own code - SWIM says "ATL" where FAA data says "A80". */}
             {p.frequencies?.length > 0 && (
               <span style={{ display: 'inline-flex', gap: '6px', alignItems: 'center', marginLeft: 'auto', flexWrap: 'wrap' }}>
                 {p.frequencies.map(f => {
                   const overlying = String(f.basis || '').startsWith('overlying-center');
+                  const terminal = String(f.basis || '').startsWith('terminal-');
                   const where = f.site ? `${f.site}${f.center ? ` (${f.center})` : ''}` : f.center || '';
+                  // Show the owning facility when it is not the sector's own.
+                  const otherFacility = f.center && f.center !== p.facility ? f.center : null;
                   return (
                     <a key={f.freq}
                       href={`https://www.liveatc.net/search/f.php?freq=${encodeURIComponent(f.freq)}`}
                       target="_blank" rel="noopener noreferrer"
                       title={overlying
                         ? `${where} — overlying centre, not this sector's own frequency. Search LiveATC for ${f.freq} MHz`
-                        : `${where} — search LiveATC for ${f.freq} MHz`}
+                        : terminal
+                          ? `${where} — approach/departure control. Search LiveATC for ${f.freq} MHz`
+                          : `${where} — search LiveATC for ${f.freq} MHz`}
                       style={{
                         fontFamily: 'monospace', fontSize: '0.8rem',
                         color: overlying ? '#7dd3fc99' : '#38bdf8',
                         textDecoration: 'none',
                         border: `1px ${overlying ? 'dashed' : 'solid'} rgba(56,189,248,${overlying ? 0.2 : 0.3})`,
                         borderRadius: '4px', padding: '2px 7px',
-                      }}>{f.freq}{overlying && f.center ? <span style={{ fontSize: '0.62rem', marginLeft: '4px', opacity: 0.75 }}>{f.center}</span> : null}</a>
+                      }}>{f.freq}{otherFacility ? <span style={{ fontSize: '0.62rem', marginLeft: '4px', opacity: 0.75 }}>{otherFacility}</span> : null}</a>
                   );
                 })}
               </span>
@@ -357,9 +365,11 @@ function NextSectorPanel({ nextSectors, band }) {
 
       <p style={{ margin: '10px 0 0 0', fontSize: '0.7rem', color: '#6b7280' }}>
         Frequencies are the nearest same-stratum FAA transmitters to each predicted sector and may not be
-        the working frequency. Dashed entries are the overlying ARTCC's, shown where the sector is a
-        terminal facility that FAA data gives no frequency of its own — same airspace, different
-        controller. Links search LiveATC; coverage there is volunteer-run and incomplete.
+        the working frequency. Terminal sectors show approach/departure frequencies whose transmitter
+        sits inside that sector. A code beside a frequency is the facility that owns it, where that is
+        not the sector's own. Dashed entries are the overlying ARTCC's, a last resort where FAA data
+        gives the sector nothing — same airspace, different controller. Links search LiveATC; coverage
+        there is volunteer-run and incomplete.
       </p>
     </div>
   );

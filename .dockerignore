@@ -44,3 +44,6 @@ logs
 
 # Diagnostics the Solace jar used to write before its logging was redirected.
 backend/log
+
+# NASR download scratch; the parsed tables are committed, the zips are not needed
+backend/data/_nasr

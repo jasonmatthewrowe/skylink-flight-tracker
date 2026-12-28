@@ -10,18 +10,28 @@
 // What it gives is every real frequency for a center with a position and an
 // altitude stratum, which can be narrowed against an observed sector polygon.
 //
-// Usage: node buildFaaFrequencies.js [--cycle YYYY-MM-DD]
+// Usage: node buildFaaFrequencies.js [--cycle YYYY-MM-DD] [--zip PATH]
+//
+// --cycle defaults to the current 28-day cycle, worked out from the date.
+// --zip reads an already-downloaded AFF.zip instead of fetching one, for an
+// offline rebuild or where outbound HTTPS is proxied (Node's https module does
+// not read the proxy environment that curl does).
 import https from 'https';
 import fs from 'fs';
 import path from 'path';
-import { execFileSync } from 'child_process';
+import { fileURLToPath } from 'url';
+import { readZipEntry } from './nasrZip.js';
+import { currentNasrCycle } from './nasrCycle.js';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const argOf = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
-const CYCLE = argOf('--cycle', '2026-12-24');
+const CYCLE = argOf('--cycle', currentNasrCycle());
 const URL = `https://nfdc.faa.gov/webContent/28DaySub/${CYCLE}/AFF.zip`;
-const WORK = path.join('data', '_nasr');
-const OUT = path.join('data', 'artccFrequencies.json');
+// Absolute, so a rebuild works whatever directory it is launched from - the
+// scheduled rebuild does not run from backend/.
+const WORK = path.join(__dirname, 'data', '_nasr');
+const OUT = path.join(__dirname, 'data', 'artccFrequencies.json');
 
 // DD-MM-SS.sss[NSEW] -> signed decimal degrees
 function dms(s) {
@@ -34,7 +44,8 @@ function dms(s) {
 
 function download(url, dest) {
     return new Promise((resolve, reject) => {
-        https.get(url, res => {
+        // The FAA server answers GET but refuses HEAD, and wants a User-Agent.
+        https.get(url, { headers: { 'User-Agent': 'skylink-nasr-fetch/1.0' } }, res => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location)
                 return download(res.headers.location, dest).then(resolve, reject);
             if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode} for ${url}`));
@@ -46,24 +57,25 @@ function download(url, dest) {
 }
 
 const main = async () => {
-    fs.rmSync(WORK, { recursive: true, force: true });
-    fs.mkdirSync(WORK, { recursive: true });
-    const zip = path.join(WORK, 'AFF.zip');
-    console.log(`downloading ${URL}`);
-    await download(URL, zip);
-    console.log(`  ${fs.statSync(zip).size} bytes`);
+    const local = argOf('--zip', null);
+    let zip;
+    if (local) {
+        zip = path.resolve(local);
+        if (!fs.existsSync(zip)) { console.error(`no such file: ${zip}`); process.exit(1); }
+        console.log(`reading ${zip}`);
+    } else {
+        fs.rmSync(WORK, { recursive: true, force: true });
+        fs.mkdirSync(WORK, { recursive: true });
+        zip = path.join(WORK, 'AFF.zip');
+        console.log(`downloading ${URL}`);
+        await download(URL, zip);
+    }
+    console.log(`  ${fs.statSync(zip).size.toLocaleString()} bytes`);
 
-    // extract with the platform unzip; pass paths as arguments, never shell-interpolated
-    try {
-        execFileSync('powershell.exe', ['-NoProfile', '-Command',
-            `Expand-Archive -LiteralPath '${path.resolve(zip)}' -DestinationPath '${path.resolve(WORK)}' -Force`],
-            { stdio: 'ignore' });
-    } catch (e) { console.error('extract failed:', e.message); process.exit(1); }
-
-    const txt = path.join(WORK, 'AFF.txt');
-    if (!fs.existsSync(txt)) { console.error('AFF.txt not found after extract'); process.exit(1); }
-
-    const lines = fs.readFileSync(txt, 'latin1').split(/\r?\n/);
+    // Read the member straight out of the zip. This used to shell out to
+    // powershell.exe Expand-Archive, which works on the Windows dev box and
+    // nowhere else - the scheduled rebuild now runs in a Linux container.
+    const lines = readZipEntry(zip, 'AFF.txt').toString('latin1').split(/\r?\n/);
     const sites = new Map();   // "CENTER|SITE" -> {lat, lon}
     const freqs = [];
 
