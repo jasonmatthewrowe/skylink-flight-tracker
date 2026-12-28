@@ -71,14 +71,14 @@ instead of retrying.
 
 ## Known gaps
 
-- **Frequency candidates now reach 97.0% of observed sector-bands** (1,689 of
+- **Frequency candidates now reach 96.0% of observed sector-bands** (1,672 of
   1,741), measured against the committed `sectors.geojson`:
 
   | facility group | polygons | with a candidate |
   |---|---|---|
   | US ARTCCs | 1,357 | **100%** (82% with a transmitter inside the polygon) |
-  | terminal (TRACON, approach) | 310 | **100%** |
-  | Canadian FIRs (ZYZ, ZUL, ZQM, ZVR, ZWG, ZEG) | 74 | 30% — see below |
+  | terminal (TRACON, approach) | 310 | **99.7%** |
+  | Canadian FIRs (ZYZ, ZUL, ZQM, ZVR, ZWG, ZEG) | 74 | 8% — see below |
 
   Terminal facilities used to be a flat 0%. NASR's AFF file, which
   `buildFaaFrequencies.js` reads, covers ARTCCs only, so PCT, N90, SCT and the
@@ -96,11 +96,21 @@ instead of retrying.
   Where a candidate's owning facility differs from the sector's own code, the UI
   shows it beside the frequency.
 
-  The Canadian 30% is entirely border sectors that physically contain a US
-  approach control. That is a real transmitter in that airspace, so it is
-  offered; NAV CANADA's own frequencies are not in NASR at all.
+  Approach frequencies are offered in the **LOW band only** (below 24,000 ft).
+  Every row in that table is an approach or departure frequency, so a candidate
+  in the HIGH or SUPER band is wrong by construction — an aircraft at FL350 is
+  not on approach control. Gating it costs a percentage point of headline
+  coverage (97.0% → 96.0%) and removes 25 confidently wrong answers, among them
+  Burlington VT approach for a sector over the Montreal FIR at FL350+. Eight of
+  those fall through to a band-correct overlying centre; the other 17 honestly
+  get nothing.
 
-  The last resort, for the 15 polygons that neither tier reaches, is the
+  That gate is also most of why the Canadian figure is only 8%: what remains is
+  low-altitude border sectors that physically contain a US approach control,
+  which is a real transmitter in that airspace. NAV CANADA's own frequencies are
+  not in NASR at all.
+
+  The last resort, for the 23 polygons that neither tier reaches, is the
   **overlying ARTCC** — the centre whose observed airspace contains that sector
   at the same altitude band. Those carry `basis: overlying-center-*` and the UI
   draws them dashed, because they cover the same airspace but are not that
@@ -125,11 +135,13 @@ instead of retrying.
 
   Both work out the current cycle from the date; pass `--cycle YYYY-MM-DD` to
   pin one, `--zip PATH` to parse a zip you already have, or `--out PATH` to
-  write somewhere else. Note that Node's `https` does not read proxy environment
-  variables, so behind a proxy, fetch the zip with `curl` and pass `--zip`.
-  Output goes to `$SKYLINK_DATA_DIR` when that is set, so a rebuild run inside
-  the container lands on the volume rather than failing against root-owned
-  `/app/data`.
+  write somewhere else. `buildTerminalFrequencies.js` refuses to overwrite a
+  working table with one below `--min-row-ratio` (default `0.5`) of the rows
+  already there; pass `0` when a drop is expected. Note that Node's `https` does
+  not read proxy environment variables, so behind a proxy, fetch the zip with
+  `curl` and pass `--zip`. Output goes to `$SKYLINK_DATA_DIR` when that is set,
+  so a rebuild run inside the container lands on the volume rather than failing
+  against root-owned `/app/data`.
 - `backend/data/ZKC.sct2` is referenced by `server.js` but absent, and
   `ZLA.sct2` is empty, so sct2 sub-sector geometry is effectively unused.
 - **The observatory is one 3.8 h daytime window** (16:00–19:00 UTC). Sectors
@@ -307,6 +319,11 @@ cycle directory carrying one but not yet the other refreshes what it can. A
 table that will not parse, is empty, or has fallen below `NASR_MIN_ROW_RATIO`
 (default `0.5`) of the rows being served is rejected, because an out-of-date
 table beats an empty one — an empty one means no candidate frequencies at all.
+`buildTerminalFrequencies.js` applies a floor of its own, but against whatever
+sits at its `--out`; the scheduled refresh writes to an empty staging path, so
+it passes `--min-row-ratio 0` and does the comparison here instead, against the
+table actually being served and for both tables alike. The builder's own floor
+is what guards a run by hand.
 Reasons land in `maintenance.lastFrequencyRefreshError`, and
 `maintenance.frequencyTables` reports which copy of each table is live and how
 many rows it holds.

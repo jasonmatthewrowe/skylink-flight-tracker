@@ -58,8 +58,17 @@ const HANDOFFS_PATH = process.env.HANDOFFS_JSON   || path.join(DATA_DIR, 'handof
  * to the baked one for the same reason.
  */
 const FREQUENCY_TABLES = [
-    { key: 'artcc',    file: 'artccFrequencies.json',    script: 'buildFaaFrequencies.js' },
-    { key: 'terminal', file: 'terminalFrequencies.json', script: 'buildTerminalFrequencies.js' }
+    { key: 'artcc', file: 'artccFrequencies.json', script: 'buildFaaFrequencies.js' },
+    {
+        key: 'terminal', file: 'terminalFrequencies.json', script: 'buildTerminalFrequencies.js',
+        // buildTerminalFrequencies.js carries a row-count floor of its own, which
+        // it measures against whatever sits at --out. Here that is an empty
+        // staging path, so the floor can only ever be 0 - a no-op dressed as a
+        // check. Turn it off explicitly and let the gate below do the work
+        // against the table actually being served, so both tables are judged the
+        // same way. The builder's own floor still guards a run by hand.
+        args: ['--min-row-ratio', '0']
+    }
 ];
 
 const PRUNE_INTERVAL_MIN   = num(process.env.PRUNE_INTERVAL_MINUTES, 60);
@@ -314,13 +323,21 @@ export async function refreshFrequencyTables({ force = false, cycle } = {}) {
     let refreshed = 0, failed = 0;
 
     try {
-        for (const { key, file, script } of FREQUENCY_TABLES) {
+        for (const { key, file, script, args = [] } of FREQUENCY_TABLES) {
             const target = path.join(DATA_DIR, file);
             const staged = `${target}.new`;
-            try { fs.rmSync(staged, { force: true }); } catch { /* nothing to remove */ }
+            // A builder that stages internally writes `${staged}.new` on its way
+            // to `staged`, so clear that too rather than leave it on the volume
+            // after a crash mid-write.
+            const discard = () => {
+                for (const f of [staged, `${staged}.new`]) {
+                    try { fs.rmSync(f, { force: true }); } catch { /* nothing to remove */ }
+                }
+            };
+            discard();
 
             try {
-                const build = await runScript(script, ['--cycle', CYCLE, '--out', staged]);
+                const build = await runScript(script, ['--cycle', CYCLE, '--out', staged, ...args]);
                 if (!build.ok) {
                     throw new Error(`${script} failed: ${(build.err || build.out).trim().slice(-300)}`);
                 }
@@ -337,7 +354,7 @@ export async function refreshFrequencyTables({ force = false, cycle } = {}) {
                 console.log(`[Maintenance] ${file}: ${check.rows.toLocaleString()} rows ` +
                             `(was ${(live[key]?.rows ?? 0).toLocaleString()})`);
             } catch (e) {
-                try { fs.rmSync(staged, { force: true }); } catch { /* nothing to remove */ }
+                discard();
                 results[key] = { ok: false, error: e.message };
                 failed++;
                 // The served table is untouched, which is the point of staging.
