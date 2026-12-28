@@ -80,8 +80,12 @@ instead of retrying.
 - **The observatory is one 3.8 h daytime window** (16:00–19:00 UTC). Sectors
   combine overnight, so sectors that only exist off-peak are missing, and
   predictions reflect daytime flows. Collect more and rebuild to widen it.
-- **Next-sector prediction is ~34% top-1, ~68% top-3** for centre sectors.
-  Treat it as a shortlist of frequencies to have open, not an answer.
+- **Next-sector prediction is ~33% top-1, ~62% top-3** for centre sectors,
+  measured on a time-based holdout (graph built on the first 75% of the
+  window, scored on the last 25%). Scoring in-sample inflates top-3 to ~68%;
+  the holdout figure is the one to trust. Coverage is good - only 0.4% of
+  centre handoffs hit a sector the graph has never seen. Treat it as a
+  shortlist of frequencies to have open, not an answer.
 - Predicted frequencies are the nearest same-stratum FAA transmitters to the
   predicted sector's centroid. NASR publishes no sector→frequency mapping, so
   these are candidates, not the working frequency.
