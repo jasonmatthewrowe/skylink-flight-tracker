@@ -5,24 +5,19 @@ import fs from 'fs';
 import * as turf from '@turf/turf';
 import * as cheerio from 'cheerio';
 import { parseSct2File } from './sct2Parser.js';
-import { startSwimConsumer, flightSectorCache, timestampCache } from './swimConsumer.js';
+import { startSwimConsumer, stopSwimConsumer, flightSectorCache, timestampCache } from './swimConsumer.js';
 import { getLiveAtcUrl } from './data/liveatcFeeds.js';
 import { getFaaFrequency, getTraconFrequency } from './data/faaFrequencies.js';
 import { candidateFrequencies, candidateFrequenciesForSector } from './data/sectorFrequency.js';
 import * as sectorGeometry from './data/sectorGeometry.js';
 import { predictNextSector, graphAvailable, graphMeta } from './data/handoffGraph.js';
+import { startMaintenance, stopMaintenance, maintenanceState, rebuildArtifacts } from './maintenance.js';
+import { observatoryStats, closeObservatory, flushBuffers } from './observatory.js';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
-function getChromePath() {
-    const paths = [
-        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
-    ];
-    for (const p of paths) {
-        if (fs.existsSync(p)) return p;
-    }
-    return null;
-}
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
 import axios from 'axios';
 
 const app = express();
@@ -515,9 +510,77 @@ app.get('/api/handoffs', (req, res) => {
     res.json(result);
 });
 
-const PORT = 3001;
-const server = app.listen(PORT, () => {
-    console.log(`Backend listening on port ${PORT}`);
+// ---------------------------------------------------------------- health
+// A container needs a cheap, dependency-free liveness signal. "Healthy" here
+// means the SWIM feed is actually delivering: the process can be up, the port
+// open and the API answering while the feed is dead, which is the failure that
+// matters. Returns 503 so Docker's HEALTHCHECK can restart us.
+const STALE_FEED_MS = Number(process.env.HEALTH_STALE_FEED_SECONDS || 300) * 1000;
+
+app.get('/api/health', (req, res) => {
+    let obs = null;
+    try { obs = observatoryStats(); } catch { /* db may not be open yet */ }
+
+    const lastTs = obs?.lastTs || null;
+    const feedAgeMs = lastTs ? Date.now() - lastTs : null;
+    const booting = process.uptime() < 120;
+    const feedOk = feedAgeMs != null && feedAgeMs < STALE_FEED_MS;
+
+    const body = {
+        status: feedOk || booting ? 'ok' : 'degraded',
+        uptimeSeconds: Math.round(process.uptime()),
+        feed: {
+            lastObservation: lastTs ? new Date(lastTs).toISOString() : null,
+            ageSeconds: feedAgeMs != null ? Math.round(feedAgeMs / 1000) : null,
+            staleAfterSeconds: STALE_FEED_MS / 1000,
+            flightsTracked: flightSectorCache?.size ?? null
+        },
+        observatory: obs && {
+            rawRows: obs.rawRows, cells: obs.cells, edges: obs.edges,
+            megabytes: obs.megabytes, retentionHours: obs.retentionHours, grid: obs.grid
+        },
+        artifacts: {
+            sectors: sectorGeometry.available() ? sectorGeometry.summary() : null,
+            handoffGraph: graphAvailable() ? graphMeta() : null
+        },
+        maintenance: maintenanceState()
+    };
+    res.status(body.status === 'ok' ? 200 : 503).json(body);
+});
+
+// Trigger a rebuild without waiting for the schedule. Local-only by default:
+// it spawns CPU-heavy child processes, so it must not be reachable from a
+// reverse proxy unless explicitly opened.
+app.post('/api/rebuild', async (req, res) => {
+    if (process.env.ALLOW_REMOTE_REBUILD !== 'true') {
+        const ip = req.ip || req.socket.remoteAddress || '';
+        if (!/^(::1|::ffff:127\.|127\.)/.test(ip)) {
+            return res.status(403).json({ error: 'rebuild is local-only; set ALLOW_REMOTE_REBUILD=true to open it' });
+        }
+    }
+    res.json(await rebuildArtifacts({ force: req.query.force === 'true' }));
+});
+
+// ------------------------------------------------------- static client
+// In the container the built client is served by this same process, so the
+// whole app is one image on one port. In dev the Vite server handles it and
+// this directory simply does not exist.
+const CLIENT_DIR = process.env.CLIENT_DIR || path.join(__dirname, 'public');
+if (fs.existsSync(path.join(CLIENT_DIR, 'index.html'))) {
+    console.log(`Serving client from ${CLIENT_DIR}`);
+    app.use(express.static(CLIENT_DIR));
+    // SPA fallback for anything that is not an API route or a real file.
+    app.get(/^\/(?!api\/).*/, (req, res, next) => {
+        if (req.method !== 'GET') return next();
+        res.sendFile(path.join(CLIENT_DIR, 'index.html'), err => err && next());
+    });
+}
+
+const PORT = Number(process.env.PORT || 3001);
+const HOST = process.env.HOST || '0.0.0.0';
+const server = app.listen(PORT, HOST, () => {
+    console.log(`Backend listening on ${HOST}:${PORT}`);
+    startMaintenance();
 });
 
 // Windows lets a second process bind a port that is already listening
@@ -537,3 +600,34 @@ server.on('error', (err) => {
     }
     process.exit(1);
 });
+
+// ------------------------------------------------------ graceful shutdown
+// `docker stop` sends SIGTERM. Without handling it the buffered aggregates
+// (flushed on a timer) lose up to a few seconds of ingest, and the Java child
+// is orphaned - the same grandchild-survives-parent problem that left stray
+// collectors behind on Windows.
+let shuttingDown = false;
+function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\n[Shutdown] ${signal} received, stopping cleanly...`);
+
+    stopMaintenance();
+    stopSwimConsumer();
+    try { flushBuffers(); } catch (e) { console.warn(`[Shutdown] flush: ${e.message}`); }
+
+    server.close(() => {
+        try { closeObservatory(); } catch (e) { console.warn(`[Shutdown] close: ${e.message}`); }
+        console.log('[Shutdown] done');
+        process.exit(0);
+    });
+
+    // Do not hang forever on lingering connections.
+    setTimeout(() => {
+        console.warn('[Shutdown] forced after timeout');
+        try { closeObservatory(); } catch { /* best effort */ }
+        process.exit(0);
+    }, 10_000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT',  () => shutdown('SIGINT'));

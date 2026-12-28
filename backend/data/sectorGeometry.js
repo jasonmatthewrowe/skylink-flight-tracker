@@ -15,7 +15,10 @@ import { fileURLToPath } from 'url';
 import * as turf from '@turf/turf';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const GEO_PATH = path.join(__dirname, 'sectors.geojson');
+// In a container the artifacts live on the mounted volume so rebuilds persist
+// across image updates; in dev they sit next to this module.
+const DATA_DIR = process.env.SKYLINK_DATA_DIR || __dirname;
+const GEO_PATH = process.env.SECTORS_GEOJSON || path.join(DATA_DIR, 'sectors.geojson');
 
 let geo = null;
 let loadError = null;
@@ -41,6 +44,20 @@ function load() {
         console.warn(`[Sectors] No sector polygons (${e.code || e.message}). Run: node buildSectorMap.js`);
     }
     return geo;
+}
+
+/**
+ * Drop the cached polygons so the next call re-reads sectors.geojson.
+ * Used after a scheduled rebuild, so a long-running collector picks up fresh
+ * boundaries without a restart.
+ */
+export function reload() {
+    geo = null;
+    loadError = null;
+    byKey.clear();
+    byBand.clear();
+    centroidCache.clear();
+    return !!load();
 }
 
 export function available() {

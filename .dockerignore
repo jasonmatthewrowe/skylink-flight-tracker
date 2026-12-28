@@ -1,0 +1,43 @@
+# Build context hygiene. The backend tree carries a bundled Windows JRE and a
+# multi-GB observatory database; neither belongs in the image.
+
+.git
+.gitignore
+*.md
+!README.md
+
+node_modules
+**/node_modules
+client/dist
+
+# Bundled Windows JRE (~180 MB). The image installs a system JRE instead, and
+# resolveJava() falls back to PATH when backend/jre11/ is absent.
+backend/jre11
+
+# Collected data. The observatory can be hundreds of MB to gigabytes; the
+# container starts a fresh one on its volume.
+backend/data/observatory.db
+backend/data/observatory.db-wal
+backend/data/observatory.db-shm
+**/*.db
+**/*.db-wal
+**/*.db-shm
+
+# Secrets. Credentials are passed as environment variables at run time.
+.env
+**/.env
+**/.env.*
+!**/.env.example
+
+# Windows-only operational tooling, irrelevant in a container.
+scripts/Install-CollectorTask.ps1
+backend/collect.bat
+backend/bin/run.bat
+
+# Local noise
+validation-report.json
+*.log
+logs
+.vscode
+.idea
+.claude

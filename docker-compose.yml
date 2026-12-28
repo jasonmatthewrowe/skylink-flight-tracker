@@ -1,0 +1,65 @@
+# SkyLink — docker compose for a server or NAS.
+#
+#   cp .env.example .env     # fill in the SWIM credentials
+#   docker compose up -d --build
+#   curl localhost:3001/api/health
+#
+# Credentials come from .env and are never baked into the image.
+
+services:
+  skylink:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: skylink:latest
+    container_name: skylink
+    restart: unless-stopped
+
+    ports:
+      - "${SKYLINK_PORT:-3001}:3001"
+
+    volumes:
+      # Database and rebuilt artifacts. Survives image updates.
+      - ./data:/data
+
+    environment:
+      # --- FAA SWIM / SCDS credentials (required for live data) ---
+      SWIM_CLIENT_URL: "${SWIM_CLIENT_URL}"
+      SWIM_QUEUE_NAME: "${SWIM_QUEUE_NAME}"
+      SWIM_USERNAME: "${SWIM_USERNAME}"
+      SWIM_PASSWORD: "${SWIM_PASSWORD}"
+
+      # --- ownership / locale ---
+      PUID: "${PUID:-99}"
+      PGID: "${PGID:-100}"
+      TZ: "${TZ:-Etc/UTC}"
+
+      # --- storage policy ---
+      # Hours of raw observations to keep. The converging aggregates are the
+      # lasting record; raw rows are a debugging buffer at ~7 GB/day, so this
+      # is the main disk-usage dial. 0 keeps none (~25 MB total).
+      OBSERVATORY_RAW_RETENTION_HOURS: "${OBSERVATORY_RAW_RETENTION_HOURS:-24}"
+      # Spatial grid, cells per degree. 20 = 0.05 deg (~5.5 km), which
+      # reproduces sector hulls at ~93% shape overlap. Raise for sharper
+      # boundaries at more rows; see observatory.js for measurements.
+      OBSERVATORY_GRID: "${OBSERVATORY_GRID:-20}"
+
+      # --- maintenance schedule ---
+      PRUNE_INTERVAL_MINUTES: "${PRUNE_INTERVAL_MINUTES:-60}"
+      REBUILD_INTERVAL_HOURS: "${REBUILD_INTERVAL_HOURS:-24}"
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3001/api/health > /dev/null || exit 1"]
+      interval: 60s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
+
+    # The Java child plus Node's heap. Raise if a rebuild is OOM-killed.
+    mem_limit: ${SKYLINK_MEM_LIMIT:-2g}
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

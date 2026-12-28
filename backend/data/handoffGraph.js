@@ -16,7 +16,8 @@ import { candidateFrequenciesForSector } from './sectorFrequency.js';
 import { getCentroid } from './sectorGeometry.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const GRAPH_PATH = path.join(__dirname, 'handoffs.json');
+const DATA_DIR = process.env.SKYLINK_DATA_DIR || __dirname;
+const GRAPH_PATH = process.env.HANDOFFS_JSON || path.join(DATA_DIR, 'handoffs.json');
 
 /** Below this many band-specific samples, fall back to the overall ranking. */
 const MIN_BAND_SAMPLES = 8;
@@ -36,6 +37,17 @@ function load() {
         console.warn(`[Handoff] No handoff graph available (${e.code || e.message}). ` +
                      `Run: node buildHandoffGraph.js`);
     }
+}
+
+/**
+ * Drop the cached graph so the next call re-reads handoffs.json. Used after a
+ * scheduled rebuild, so predictions improve without restarting the collector.
+ */
+export function reloadGraph() {
+    graph = null;
+    loadError = null;
+    load();
+    return !!graph;
 }
 
 export function graphAvailable() {

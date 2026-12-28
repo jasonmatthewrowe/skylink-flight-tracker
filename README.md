@@ -115,7 +115,14 @@ cd backend
 node progress.js          # how much usable data so far
 node buildSectorMap.js    # observations -> data/sectors.geojson
 node buildHandoffGraph.js # observations -> data/handoffs.json
+node validateLive.js      # score predictions against live traffic
 ```
+
+`validateLive.js` is the honest check on the numbers below. It snapshots the
+sector every active flight is in now, records what the graph predicts, waits,
+then scores what actually happened - so nothing it measures existed when the
+graph was built. `--wait-minutes` sets the window (12 by default; longer
+catches more handoffs), `--min-prob` scores only confident predictions.
 
 Both derived artifacts are committed (1.6 MB total), so a fresh clone has a
 working map without re-collecting. The raw `observatory.db` is not.
@@ -129,6 +136,90 @@ distinct even when sectors are combined in real life.
 (e.g. `PCT/3M` and `UCT/3M` are one Potomac sector). These are detected by
 reversal rate: alias pairs flip back within 120 s about 99% of the time while
 genuine neighbours reverse ~0%, so the threshold between them is uncontentious.
+
+## Running in Docker (Unraid, or any server)
+
+One image, one port: Express serves the API and the built client, and
+supervises the Java SWIM consumer as a child process.
+
+```bash
+cp .env.example .env        # add your SCDS queue credentials
+docker compose up -d --build
+curl localhost:3001/api/health
+```
+
+For Unraid, import `docker/skylink.unraid.xml` as a user template (or copy it to
+`/boot/config/plugins/dockerMan/templates-user/my-SkyLink.xml`) and fill in the
+SWIM fields. Data goes to `/mnt/user/appdata/skylink`.
+
+### Why storage needed redesigning first
+
+Keeping every raw observation costs **~7 GB/day** — 1.2M rows/hour, about
+2.5 TB/year. That is survivable for an afternoon on a laptop and impossible for
+a server running continuously, so the lasting record is now two aggregate
+tables that *converge* instead of growing:
+
+| table | holds | bound |
+|---|---|---|
+| `sector_cell` | one row per (facility, sector, band, grid cell) | ~2.1M rows, ~84 MB |
+| `handoff_edge` | one row per (from, to, band) with a reversal counter | ~10k rows |
+
+Raw `observation` rows become a rolling window
+(`OBSERVATORY_RAW_RETENTION_HOURS`, default 24) used only for ad-hoc queries
+and `validateLive.js`. Pruning them does not touch the aggregates.
+
+Snapping positions to a grid is what makes `sector_cell` bounded. The default
+is 0.05° (~5.5 km), measured against hulls built from full-resolution points:
+
+| grid | median shape overlap | sectors under 5,000 km² | storage at convergence |
+|---|---|---|---|
+| 0.10° | 91.1% | 66.9% | ~21 MB |
+| **0.05°** | **92.8%** | **80.3%** | **~84 MB** |
+| 0.02° | 96.7% | 89.3% | ~500 MB |
+
+Fidelity falls off on small sectors because an 11 km cell is coarse next to a
+30 km sector; large en-route sectors are unaffected. Raise `OBSERVATORY_GRID`
+for sharper boundaries — the cost is build time, not meaningful disk.
+
+An existing raw-only database is migrated with:
+
+```bash
+node backfillAggregates.js      # replays raw rows through the same logic
+```
+
+### Keeping itself current
+
+`maintenance.js` runs two jobs inside the container:
+
+- **prune** (hourly) drops raw observations past the retention window, and
+  vacuums after a large delete.
+- **rebuild** (daily) regenerates `sectors.geojson` and `handoffs.json` from the
+  aggregates, then hot-reloads them in place — no restart, no stale map.
+
+The rebuild matters more than it sounds. A graph built from one afternoon
+predicts evening handoffs poorly, because sectors *combine* overnight; running
+continuously is what closes that coverage gap. Both jobs are env-configurable
+and can be disabled with `0`. `POST /api/rebuild` triggers one immediately
+(local-only unless `ALLOW_REMOTE_REBUILD=true`).
+
+### Health
+
+`GET /api/health` reports 200 only while the feed is actually delivering, and
+503 once observations go stale (`HEALTH_STALE_FEED_SECONDS`, default 300). The
+process being up is not the failure mode worth watching — the API answers
+perfectly well with a dead SWIM connection.
+
+### Notes
+
+- Needs **Node >= 22.14** (for the built-in `node:sqlite`) and **a JRE** (for
+  the Solace client jar). The jar's bytecode targets Java 5, so any modern JRE
+  works; the image installs Debian's headless JDK 17 and `.dockerignore`
+  excludes the 121 MB JRE bundled for Windows development.
+- The Windows scheduled task (`scripts/Install-CollectorTask.ps1`) is for
+  running on Windows. In a container the restart policy replaces it, and the
+  orphaned-process problem goes away because stopping a container kills the
+  whole process group.
+- The 60-day SWIM inactivity timeout stops mattering once this runs 24/7.
 
 ## API
 

@@ -20,5 +20,8 @@
     "flightradar24-client": "^1.0.1",
     "puppeteer-core": "^24.40.0",
     "rhea": "^3.0.4"
+  },
+  "engines": {
+    "node": ">=22.14"
   }
 }

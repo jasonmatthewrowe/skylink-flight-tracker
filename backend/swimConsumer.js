@@ -123,6 +123,45 @@ function startHeartbeat() {
     heartbeatTimer.unref?.();
 }
 
+/** The spawned Java consumer, so it can be stopped with the process. */
+let swimChild = null;
+
+/**
+ * Locate a Java runtime: JAVA_HOME, then a JRE bundled under backend/jre11/,
+ * then whatever `java` is on PATH. Returns null if none is usable.
+ */
+function resolveJava() {
+    const exe = process.platform === 'win32' ? 'java.exe' : 'java';
+
+    if (process.env.JAVA_HOME) {
+        const p = path.join(process.env.JAVA_HOME, 'bin', exe);
+        if (fs.existsSync(p)) return p;
+    }
+
+    // Any JRE directory dropped under backend/jre11/ (the Windows dev setup).
+    const bundled = path.resolve('jre11');
+    if (fs.existsSync(bundled)) {
+        for (const dir of fs.readdirSync(bundled)) {
+            const p = path.join(bundled, dir, 'bin', exe);
+            if (fs.existsSync(p)) return p;
+        }
+    }
+
+    // On PATH. spawn() resolves it, so just report the bare name.
+    const sep = process.platform === 'win32' ? ';' : ':';
+    for (const dir of (process.env.PATH || '').split(sep)) {
+        if (dir && fs.existsSync(path.join(dir, exe))) return exe;
+    }
+    return null;
+}
+
+/** Stop the Java consumer. Called on container shutdown so it is not orphaned. */
+export function stopSwimConsumer() {
+    if (!swimChild) return;
+    try { swimChild.kill('SIGTERM'); } catch { /* already gone */ }
+    swimChild = null;
+}
+
 export function startSwimConsumer() {
     if (!process.env.SWIM_CLIENT_URL || !process.env.SWIM_QUEUE_NAME) {
         console.warn("SWIM Consumer disabled: Missing credentials");
@@ -132,25 +171,33 @@ export function startSwimConsumer() {
     console.log(`Starting FAA SWIM TIBCO Proxy Consumer...`);
     startHeartbeat();
 
-    const javaBinPath = path.resolve('jre11', 'jdk-11.0.30+7-jre', 'bin');
-    
+    const javaExe = resolveJava();
+    if (!javaExe) {
+        console.error('[SWIM] No Java runtime found. Set JAVA_HOME, put `java` on PATH,');
+        console.error('[SWIM] or place a JRE under backend/jre11/. The Solace consumer needs one.');
+        return;
+    }
+
+    const user = process.env.SWIM_USERNAME.replace('@ops', '');
+    // Spawned directly, with no shell and no bin/run wrapper: the wrapper was
+    // cmd.exe-only, and going through a shell meant every -D value had to carry
+    // its own quotes (windowsVerbatimArguments). Passing argv straight to java
+    // works the same on Windows and Linux and needs no quoting at all.
     const args = [
-        `"-DproviderUrl=${process.env.SWIM_CLIENT_URL}"`,
-        `"-Dqueue=${process.env.SWIM_QUEUE_NAME}"`,
-        `"-DconnectionFactory=${process.env.SWIM_USERNAME.replace('@ops','')}.CF"`,
-        `"-Dusername=${process.env.SWIM_USERNAME.replace('@ops','')}"`,
-        `"-Dpassword=${process.env.SWIM_PASSWORD}"`,
-        `"-Dvpn=FDPS"`,
-        `"-Doutput=com.harris.cinnato.outputs.StdoutOutput"`
+        `-DproviderUrl=${process.env.SWIM_CLIENT_URL}`,
+        `-Dqueue=${process.env.SWIM_QUEUE_NAME}`,
+        `-DconnectionFactory=${user}.CF`,
+        `-Dusername=${user}`,
+        `-Dpassword=${process.env.SWIM_PASSWORD}`,
+        '-Dvpn=FDPS',
+        '-Doutput=com.harris.cinnato.outputs.StdoutOutput',
+        '-jar', path.join('lib', 'jumpstart-jar-with-dependencies.jar')
     ];
 
-    const child = spawn('cmd.exe', ['/c', 'bin\\run.bat', ...args], {
-        cwd: process.cwd(),
-        windowsVerbatimArguments: true,
-        env: { ...process.env, PATH: javaBinPath + ";" + process.env.PATH }
-    });
+    const child = spawn(javaExe, args, { cwd: process.cwd() });
+    swimChild = child;
 
-    child.on('error', (err) => console.error("SWIM Proxy Spawn Error: ", err));
+    child.on('error', (err) => console.error('SWIM Proxy Spawn Error: ', err));
 
     let xmlBuffer = '';
 
