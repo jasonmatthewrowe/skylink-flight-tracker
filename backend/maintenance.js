@@ -181,7 +181,19 @@ export async function rebuildArtifacts({ force = false } = {}) {
 
     flushBuffers();
     const stats = observatoryStats();
-    const newSamples = (stats.cellSamples || 0) - lastRebuildSamples;
+    const samples = stats.cellSamples || 0;
+    const newSamples = samples - lastRebuildSamples;
+
+    // Not enough collected to build a map from at all. This is the state of a
+    // fresh install, and the delta check below does not cover it: with an empty
+    // aggregate lastRebuildSamples is 0, so that check is skipped, and the
+    // rebuild used to go ahead anyway - spawning both builders and failing the
+    // polygon gate once a day with an error that reads like a fault rather than
+    // an empty database. Skipping says plainly that it is still collecting.
+    if (!force && samples < REBUILD_MIN_NEW) {
+        return { ok: true, skipped: `only ${samples.toLocaleString()} samples collected so far` };
+    }
+
     if (!force && lastRebuildSamples > 0 && newSamples < REBUILD_MIN_NEW) {
         return { ok: true, skipped: `only ${newSamples.toLocaleString()} new samples` };
     }

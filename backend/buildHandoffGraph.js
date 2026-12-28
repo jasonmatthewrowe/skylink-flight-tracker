@@ -53,7 +53,8 @@ const MAX_HANDOFF_GAP_MS = 1_800_000;
 const MIN_EDGE_SAMPLES = 2;
 
 function parseArgs(argv) {
-    const dataDir = process.env.SKYLINK_DATA_DIR || 'data';
+    // Against this module, not the working directory; see observatory.js.
+    const dataDir = process.env.SKYLINK_DATA_DIR || path.join(__dirname, 'data');
     const out = {
         db: process.env.OBSERVATORY_DB || path.join(dataDir, 'observatory.db'),
         outFile: process.env.HANDOFFS_JSON || path.join(dataDir, 'handoffs.json')

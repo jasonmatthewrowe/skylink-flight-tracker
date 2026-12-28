@@ -6,6 +6,8 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { recordObservation } from './observatory.js';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
 // In-memory cache: Maps Flight Callsign to Active Sector String
 export const flightSectorCache = new Map();
 export const timestampCache = new Map();
@@ -14,7 +16,10 @@ export const latestSwimEvents = [];
 // the source. In a container /app is root-owned and the process runs as
 // PUID:PGID, so a write under ./data was silently failing every minute and the
 // cache never survived a restart.
-const DATA_DIR = process.env.SKYLINK_DATA_DIR || 'data';
+// Resolved against this module rather than the process's working directory:
+// 'data' only resolved correctly when the command happened to be launched
+// from backend/. Identical to the old path in that case, correct elsewhere.
+const DATA_DIR = process.env.SKYLINK_DATA_DIR || path.join(__dirname, 'data');
 const CACHE_FILE = path.join(DATA_DIR, 'flightCache.json');
 
 // FAA SWIM facility code → human-readable name

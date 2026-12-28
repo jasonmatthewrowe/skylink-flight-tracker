@@ -33,8 +33,13 @@
 import { DatabaseSync } from 'node:sqlite';
 import path from 'path';
 import fs from 'fs';
+import { fileURLToPath } from 'url';
 
-const DATA_DIR = process.env.SKYLINK_DATA_DIR || 'data';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// Resolved against this module rather than the process's working directory:
+// 'data' only resolved correctly when the command happened to be launched
+// from backend/. Identical to the old path in that case, correct elsewhere.
+const DATA_DIR = process.env.SKYLINK_DATA_DIR || path.join(__dirname, 'data');
 const DB_PATH = process.env.OBSERVATORY_DB || path.join(DATA_DIR, 'observatory.db');
 
 // Hours of raw observations to keep. 0 keeps none - the aggregates are the

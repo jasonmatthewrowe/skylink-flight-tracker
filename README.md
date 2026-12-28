@@ -144,15 +144,25 @@ instead of retrying.
   against root-owned `/app/data`.
 - `backend/data/ZKC.sct2` is referenced by `server.js` but absent, and
   `ZLA.sct2` is empty, so sct2 sub-sector geometry is effectively unused.
-- **The observatory is one 3.8 h daytime window** (16:00–19:00 UTC). Sectors
-  combine overnight, so sectors that only exist off-peak are missing, and
-  predictions reflect daytime flows. Collect more and rebuild to widen it.
-- **Next-sector prediction is ~33% top-1, ~62% top-3** for centre sectors,
+- **The observatory spans 4.2 continuous days** — 2026-12-23 23:32 to
+  2026-12-28 03:54 UTC, 5,566,927 observations and 67,052 handoffs across 843
+  sectors, read from the committed `handoffs.json`. The first collection run
+  was a single 3.8 h afternoon, and the round-the-clock coverage gap that
+  created is largely closed: evenings and overnight are now in the graph.
+  Sectors still combine off-peak, so one that only ever exists at 04:00 UTC may
+  still be missing until a rebuild catches it.
+- **Next-sector prediction was ~33% top-1, ~62% top-3** for centre sectors,
   measured on a time-based holdout (graph built on the first 75% of the
   window, scored on the last 25%). Scoring in-sample inflates top-3 to ~68%;
   the holdout figure is the one to trust. Coverage is good - only 0.4% of
   centre handoffs hit a sector the graph has never seen. Treat it as a
   shortlist of frequencies to have open, not an answer.
+
+  **These figures are from the 3.8 h window, not the 4.2 days above, and have
+  not been re-run since.** Take them as a floor. Re-measuring needs a box that
+  is collecting: `validateLive.js` scores against live traffic, and the
+  time-based holdout needs raw `observation` rows, which are a 24 h rolling
+  window rather than part of the lasting record.
 - NASR publishes no sector→frequency mapping, so frequencies are inferred, not
   looked up. Candidates are ranked by containment first - a transmitter inside
   the sector's own observed polygon, which covers 82% of US centre sector-bands -
@@ -191,8 +201,9 @@ then scores what actually happened - so nothing it measures existed when the
 graph was built. `--wait-minutes` sets the window (12 by default; longer
 catches more handoffs), `--min-prob` scores only confident predictions.
 
-Both derived artifacts are committed (1.6 MB total), so a fresh clone has a
-working map without re-collecting. The raw `observatory.db` is not.
+Both derived artifacts are committed (1.19 MB total — 1,741 polygons and 843
+sectors), so a fresh clone has a working map without re-collecting. The raw
+`observatory.db` is not.
 
 Sectors are keyed `(facility, sector, altitude band)` where the bands are
 `LOW` (<FL240), `HIGH` (FL240–FL340) and `SUPER` (≥FL340); sectors overlap

@@ -81,7 +81,7 @@ import('https').then(https => {
 // Load Inner Subsectors (ZKC Mock for MVP)
 const subSectorsMap = new Map();
 try {
-    const zkcSub = parseSct2File('./data/ZKC.sct2');
+    const zkcSub = parseSct2File(path.join(__dirname, 'data', 'ZKC.sct2'));
     if (zkcSub) {
         subSectorsMap.set('KZKC', zkcSub);
         subSectorsMap.set('ZKC', zkcSub);
@@ -90,9 +90,29 @@ try {
     console.error('Failed to load subsectors:', e.message);
 }
 
-// Load VATSpy Boundaries
-const boundariesRaw = fs.readFileSync('./data/Boundaries.geojson', 'utf-8');
-const boundaries = JSON.parse(boundariesRaw);
+// Load VATSpy Boundaries.
+//
+// Resolved against this module, not the process's working directory. The old
+// './data/...' only ever worked because the container's WORKDIR happens to be
+// /app and dev runs happen to start in backend/; from anywhere else this threw
+// an unhandled ENOENT during module evaluation, before the listener existed, so
+// the server died at import with a bare stack and no stated cause. Same bug
+// class as the frequency tables, which silently served an empty table instead.
+//
+// Fatal rather than degraded, unlike the sector polygons: every position lookup
+// walks these boundaries to find its ARTCC, and the file ships in both the repo
+// and the image, so a missing copy is a broken install and not merely an
+// unseeded one. Fail with a cause that says what to do about it.
+const BOUNDARIES_PATH = path.join(__dirname, 'data', 'Boundaries.geojson');
+let boundaries;
+try {
+    boundaries = JSON.parse(fs.readFileSync(BOUNDARIES_PATH, 'utf-8'));
+} catch (e) {
+    console.error(`[FATAL] Cannot load ARTCC boundaries from ${BOUNDARIES_PATH}: ${e.message}`);
+    console.error('        This file ships with the image and the repository. Re-pull the image,');
+    console.error('        or restore backend/data/Boundaries.geojson from git.');
+    process.exit(1);
+}
 
 // Fix unclosed rings in VATSpy GeoJSON
 for (const feature of boundaries.features) {
