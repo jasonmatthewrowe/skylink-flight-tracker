@@ -290,10 +290,27 @@ if you want a process-level restart as well.
   unwritable in the container and 100 MB x 10 files where it is writable. Its
   logging is redirected to stderr (`backend/data/log4j2-stderr.xml`) — stderr
   specifically, since stdout carries the SFDPS XML.
+- **Run one collector, not two.** An SCDS subscription has a single queue, and
+  the Windows scheduled task and the container both consume it with the same
+  credentials. Depending on whether the queue is exclusive, the second consumer
+  either fails to attach or splits the message stream with the first — and a
+  split stream means both observatories see roughly half the traffic while
+  looking perfectly healthy. Disable the Windows tasks before the container goes
+  live:
+
+  ```powershell
+  Disable-ScheduledTask -TaskName "SkyLink Collector"
+  Disable-ScheduledTask -TaskName "SkyLink SWIM Keepalive"
+  ```
+
+  The keepalive is redundant anyway — see the 60-day note below.
 - The Windows scheduled task (`scripts/Install-CollectorTask.ps1`) is for
   running on Windows. In a container the restart policy replaces it, and the
   orphaned-process problem goes away because stopping a container kills the
   whole process group.
+- The container needs outbound HTTPS to `raw.githubusercontent.com` for the
+  VATSpy download at startup, but it is not a hard dependency: the failure is
+  caught and logged, and everything else still serves.
 - The 60-day SWIM inactivity timeout stops mattering once this runs 24/7.
 
 ## API
