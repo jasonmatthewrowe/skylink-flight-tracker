@@ -9,6 +9,7 @@ import { startSwimConsumer, flightSectorCache, timestampCache } from './swimCons
 import { getLiveAtcUrl } from './data/liveatcFeeds.js';
 import { getFaaFrequency, getTraconFrequency } from './data/faaFrequencies.js';
 import { candidateFrequencies } from './data/sectorFrequency.js';
+import { predictNextSector, graphAvailable, graphMeta } from './data/handoffGraph.js';
 
 function getChromePath() {
     const paths = [
@@ -271,10 +272,13 @@ app.get('/api/track', async (req, res) => {
         // NASR has no sector->frequency mapping, so when the curated table
         // misses we offer the nearest same-stratum frequencies for the center
         // as a ranked shortlist, each with a LiveATC search link to try.
+        // Altitude band drives both the frequency stratum and which slice of
+        // the handoff graph to predict from.
+        const band = altitude >= 34000 ? 'SUPER' : altitude >= 24000 ? 'HIGH' : 'LOW';
+
         let freqCandidates = [];
         if (!sectorFrequency && activeSubSector && targetFlight) {
             const fac = (activeSubSector.match(/^([A-Z]{3})/) || [])[1];
-            const band = altitude >= 34000 ? 'SUPER' : altitude >= 24000 ? 'HIGH' : 'LOW';
             if (fac && targetFlight.latitude != null) {
                 try {
                     freqCandidates = candidateFrequencies(fac, targetFlight.latitude, targetFlight.longitude, band, 5);
@@ -288,10 +292,23 @@ app.get('/api/track', async (req, res) => {
             ? `https://www.liveatc.net/search/f.php?freq=${encodeURIComponent(sectorFrequency.freq)}`
             : null;
 
+        // Where this flight is most likely handed off next, from the observed
+        // handoff graph. Band-specific when that band has enough evidence.
+        const nextSectors = activeSubSector
+            ? predictNextSector(activeSubSector, {
+                band,
+                lat: targetFlight.latitude,
+                lon: targetFlight.longitude,
+                limit: 3
+            })
+            : null;
+
         res.json({
             flight: targetFlight,
             atc: {
                 phase,
+                band,
+                nextSectors,
                 artcc: currentArtcc ? currentArtcc.properties : null,
                 activeSubSector: activeSubSector,
                 sectorTimestamp: callsign ? timestampCache.get(callsign) || null : null,
@@ -427,6 +444,104 @@ app.get('/api/data', (req, res) => {
     </html>
     `;
     res.send(html);
+});
+
+// ---------------------------------------------------------------------------
+// Sector observatory: polygons derived from observed SWIM track positions.
+// ---------------------------------------------------------------------------
+
+let sectorGeo = null;          // full FeatureCollection, loaded once
+let sectorGeoError = null;
+const sectorIndex = new Map(); // "BAND" and "BAND|FACILITY" -> [features]
+
+function loadSectorGeo() {
+    if (sectorGeo || sectorGeoError) return;
+    try {
+        const raw = fs.readFileSync('./data/sectors.geojson', 'utf8');
+        sectorGeo = JSON.parse(raw);
+        for (const f of sectorGeo.features) {
+            const { band, facility } = f.properties;
+            for (const key of [band, `${band}|${facility}`]) {
+                if (!sectorIndex.has(key)) sectorIndex.set(key, []);
+                sectorIndex.get(key).push(f);
+            }
+        }
+        console.log(`[Sectors] Loaded ${sectorGeo.features.length} observed sector polygons`);
+    } catch (e) {
+        sectorGeoError = e;
+        console.warn(`[Sectors] No sector polygons (${e.code || e.message}). Run: node buildSectorMap.js`);
+    }
+}
+
+/**
+ * GET /api/sectors?band=SUPER&facility=ZAU
+ * Returns observed sector polygons. Band is required in practice because
+ * sectors overlap vertically - without it the map is an unreadable pile.
+ */
+app.get('/api/sectors', (req, res) => {
+    loadSectorGeo();
+    if (!sectorGeo) {
+        return res.status(503).json({
+            error: 'Sector polygons not built yet. Run: node buildSectorMap.js',
+            detail: sectorGeoError?.message || null
+        });
+    }
+
+    const band = (req.query.band || '').toUpperCase();
+    const facility = (req.query.facility || '').toUpperCase();
+    const VALID_BANDS = ['LOW', 'HIGH', 'SUPER'];
+
+    let features;
+    if (!band) {
+        features = sectorGeo.features;
+    } else if (!VALID_BANDS.includes(band)) {
+        return res.status(400).json({ error: `band must be one of ${VALID_BANDS.join(', ')}` });
+    } else {
+        features = sectorIndex.get(facility ? `${band}|${facility}` : band) || [];
+    }
+
+    res.json({
+        type: 'FeatureCollection',
+        meta: { band: band || 'ALL', facility: facility || 'ALL', count: features.length },
+        features
+    });
+});
+
+/** GET /api/sectors/meta - what the observatory actually covers. */
+app.get('/api/sectors/meta', (req, res) => {
+    loadSectorGeo();
+    const facilities = new Map();
+    if (sectorGeo) {
+        for (const f of sectorGeo.features) {
+            const { facility, sector, band } = f.properties;
+            if (!facilities.has(facility)) facilities.set(facility, { sectors: new Set(), bands: new Set() });
+            facilities.get(facility).sectors.add(sector);
+            facilities.get(facility).bands.add(band);
+        }
+    }
+    res.json({
+        polygons: sectorGeo ? sectorGeo.features.length : 0,
+        handoffGraph: graphAvailable() ? graphMeta() : null,
+        facilities: [...facilities]
+            .map(([id, v]) => ({ id, sectors: v.sectors.size, bands: [...v.bands].sort() }))
+            .sort((a, b) => b.sectors - a.sectors)
+    });
+});
+
+/**
+ * GET /api/handoffs?sector=ZAU/76&band=SUPER
+ * Direct next-sector lookup, independent of any live flight.
+ */
+app.get('/api/handoffs', (req, res) => {
+    const { sector, band, lat, lon } = req.query;
+    if (!sector) return res.status(400).json({ error: 'sector is required, e.g. ZAU/76 or "ZAU Sector 76"' });
+    const result = predictNextSector(sector, {
+        band: band ? String(band).toUpperCase() : undefined,
+        lat: lat != null ? Number(lat) : undefined,
+        lon: lon != null ? Number(lon) : undefined,
+        limit: Number(req.query.limit) || 5
+    });
+    res.json(result);
 });
 
 const PORT = 3001;

@@ -31,8 +31,17 @@ export default function LiveRouteDashboard({ data, sectorHistory, countdown, fet
           </div>
         </div>
 
-        {/* Radar Map */}
-        <FlightMap flight={flight} artccName={atc.artcc?.name} />
+        {/* Radar Map — sector polygons, altitude band selector, predicted handoffs */}
+        <FlightMap
+          flight={flight}
+          artccName={atc.artcc?.name}
+          activeSubSector={atc.activeSubSector}
+          nextSectors={atc.nextSectors}
+          band={atc.band}
+        />
+
+        {/* Predicted next sector, from the observed handoff graph */}
+        <NextSectorPanel nextSectors={atc.nextSectors} band={atc.band} />
 
         {/* Flight Stats */}
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '16px' }}>
@@ -232,4 +241,112 @@ export default function LiveRouteDashboard({ data, sectorHistory, countdown, fet
         )}
       </div>
     );
+}
+
+/**
+ * Where this flight is most likely handed off next.
+ *
+ * Probabilities come from sector-to-sector handoffs actually observed in the
+ * SWIM feed, not from geometry - so they already account for the real traffic
+ * flows through a sector rather than merely which sectors touch it.
+ *
+ * `basis` says whether the ranking came from this aircraft's own altitude band
+ * or had to fall back to all altitudes; that distinction matters because a
+ * SUPER overflight and a HIGH descent leave the same sector in different
+ * directions.
+ */
+function NextSectorPanel({ nextSectors, band }) {
+  if (!nextSectors) return null;
+
+  if (!nextSectors.available) {
+    const why = {
+      'graph-not-built': 'Handoff graph not built yet — run: node buildHandoffGraph.js',
+      'sector-not-observed': `No handoffs observed yet out of ${nextSectors.from || 'this sector'}.`,
+      'unparseable-sector': 'Current sector could not be matched to the handoff graph.',
+    }[nextSectors.reason] || 'Next-sector prediction unavailable.';
+    return (
+      <div className="glass-panel" style={{ marginBottom: '16px', borderLeft: '3px solid #475569' }}>
+        <p style={{ margin: 0, fontSize: '0.85rem', color: '#94a3b8' }}>🔮 Next Sector — {why}</p>
+      </div>
+    );
+  }
+
+  const { predictions, basis, totalHandoffs, fromLabel } = nextSectors;
+  if (!predictions.length) return null;
+
+  const bandNote = basis === 'all-altitudes'
+    ? `all altitudes (too few ${band} samples)`
+    : `${basis} band`;
+
+  return (
+    <div className="glass-panel" style={{ marginBottom: '16px', borderLeft: '3px solid #22c55e' }}>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
+        <p style={{ margin: 0, fontSize: '0.9rem', color: '#22c55e', fontWeight: 'bold' }}>
+          🔮 Likely Next Sector
+        </p>
+        <span style={{ fontSize: '0.75rem', color: '#6b7280' }}>
+          from {fromLabel} · {bandNote} · {totalHandoffs.toLocaleString()} observed handoffs
+        </span>
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+        {predictions.map((p, i) => (
+          <div key={p.sector} style={{
+            display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap',
+            background: i === 0 ? 'rgba(34,197,94,0.10)' : 'rgba(255,255,255,0.03)',
+            border: `1px solid ${i === 0 ? 'rgba(34,197,94,0.35)' : 'rgba(255,255,255,0.08)'}`,
+            borderRadius: '6px', padding: '8px 10px',
+          }}>
+            <span style={{
+              fontFamily: 'monospace', fontWeight: 'bold', fontSize: '0.95rem',
+              color: i === 0 ? '#22c55e' : '#cbd5e1', minWidth: '120px',
+            }}>{p.label}</span>
+
+            {/* Probability bar — relative likelihood at a glance */}
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', minWidth: '130px' }}>
+              <span style={{ width: '70px', height: '6px', background: 'rgba(255,255,255,0.08)', borderRadius: '3px', overflow: 'hidden' }}>
+                <span style={{
+                  display: 'block', height: '100%', borderRadius: '3px',
+                  width: `${Math.round(p.probability * 100)}%`,
+                  background: i === 0 ? '#22c55e' : '#64748b',
+                }} />
+              </span>
+              <span style={{ fontFamily: 'monospace', fontSize: '0.8rem', color: '#94a3b8' }}>
+                {(p.probability * 100).toFixed(0)}%
+              </span>
+            </span>
+
+            {p.handoffToNewCenter && (
+              <span style={{
+                fontSize: '0.68rem', color: '#fbbf24', border: '1px solid rgba(251,191,36,0.4)',
+                borderRadius: '4px', padding: '1px 6px', letterSpacing: '0.03em',
+              }}>NEW CENTER</span>
+            )}
+
+            {/* Frequencies to pre-tune, nearest to that sector's own centroid */}
+            {p.frequencies?.length > 0 && (
+              <span style={{ display: 'inline-flex', gap: '6px', alignItems: 'center', marginLeft: 'auto', flexWrap: 'wrap' }}>
+                {p.frequencies.map(f => (
+                  <a key={f.freq}
+                    href={`https://www.liveatc.net/search/f.php?freq=${encodeURIComponent(f.freq)}`}
+                    target="_blank" rel="noopener noreferrer"
+                    title={`${f.site || ''} — search LiveATC for ${f.freq} MHz`}
+                    style={{
+                      fontFamily: 'monospace', fontSize: '0.8rem', color: '#38bdf8',
+                      textDecoration: 'none', border: '1px solid rgba(56,189,248,0.3)',
+                      borderRadius: '4px', padding: '2px 7px',
+                    }}>{f.freq}</a>
+                ))}
+              </span>
+            )}
+          </div>
+        ))}
+      </div>
+
+      <p style={{ margin: '10px 0 0 0', fontSize: '0.7rem', color: '#6b7280' }}>
+        Frequencies are the nearest same-stratum FAA transmitters to each predicted sector and may not be
+        the working frequency. Links search LiveATC; coverage there is volunteer-run and incomplete.
+      </p>
+    </div>
+  );
 }

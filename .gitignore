@@ -35,5 +35,9 @@ backend/data/observatory.db
 backend/data/observatory.db-wal
 backend/data/observatory.db-shm
 backend/data/_nasr/
-backend/data/sectors.geojson
+# Derived sector artifacts ARE committed: together they are 1.6 MB distilled
+# from a 575 MB observation DB, and the map/prediction features need them
+# on a fresh clone. The raw DB stays out.
+# backend/data/sectors.geojson
+# backend/data/handoffs.json
 backend/progress.log

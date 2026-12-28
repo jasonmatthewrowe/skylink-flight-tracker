@@ -99,6 +99,30 @@ setInterval(() => {
     } catch(e) {}
 }, 60 * 1000);
 
+/**
+ * Throughput counters. The per-message log was replaced by a periodic
+ * heartbeat so the log stays small enough to actually read after a stall,
+ * while still proving the feed was alive and at what rate.
+ */
+export const stats = { updates: 0, lastCallsign: null, lastSector: null, startedAt: null };
+let heartbeatTimer = null;
+
+function startHeartbeat() {
+    if (heartbeatTimer) return;
+    let prev = 0;
+    stats.startedAt = Date.now();
+    heartbeatTimer = setInterval(() => {
+        const delta = stats.updates - prev;
+        prev = stats.updates;
+        const mins = ((Date.now() - stats.startedAt) / 60000).toFixed(0);
+        console.log(
+            `[SWIM] alive ${mins}m | ${delta} updates/min | ${stats.updates.toLocaleString()} total | ` +
+            `cache ${flightSectorCache.size} flights | last ${stats.lastCallsign || '-'} ${stats.lastSector || '-'}`
+        );
+    }, 60 * 1000);
+    heartbeatTimer.unref?.();
+}
+
 export function startSwimConsumer() {
     if (!process.env.SWIM_CLIENT_URL || !process.env.SWIM_QUEUE_NAME) {
         console.warn("SWIM Consumer disabled: Missing credentials");
@@ -106,6 +130,7 @@ export function startSwimConsumer() {
     }
 
     console.log(`Starting FAA SWIM TIBCO Proxy Consumer...`);
+    startHeartbeat();
 
     const javaBinPath = path.resolve('jre11', 'jdk-11.0.30+7-jre', 'bin');
     
@@ -219,7 +244,12 @@ export function startSwimConsumer() {
                                 lat, lon, altitude, facility: rawFacility, sector: rawSector });
                         }
 
-                        console.log(`[SWIM] Updated ${cs} -> Active Sector: ${sector}`);
+                        // Logging every update produced 257 MB in three hours,
+                        // which made the log useless for diagnosing a stall.
+                        // Counted here, summarised by the heartbeat below.
+                        stats.updates++;
+                        stats.lastCallsign = cs;
+                        stats.lastSector = sector;
                     }
                 }
             } catch (err) {}
