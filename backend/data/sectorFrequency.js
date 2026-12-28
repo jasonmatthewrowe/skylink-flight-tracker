@@ -4,16 +4,23 @@
 // never per sector number. So there is no exact "Sector 76 -> 124.8" lookup to
 // be had from public FAA data. What we can do is narrow honestly.
 //
-// Two signals, strongest first:
+// Two signals rank candidates, strongest first:
 //
 //   1. CONTAINMENT - the transmitter sits inside the sector's own observed
 //      polygon. 82% of US centre sector-bands contain at least one same-centre
 //      transmitter, and a site inside the airspace is a far better bet than
 //      one merely close to its middle.
-//   3. OVERLYING CENTRE - a last resort for terminal facilities, which AFF does
-//      not cover at all. See candidateFrequenciesForSector().
 //   2. DISTANCE - nearest to the sector centroid, used to rank within the
-//      contained set and as the fallback for the other 16%.
+//      contained set and as the fallback for the other 18%.
+//
+// Three sources are tried in order, best evidence first. See
+// candidateFrequenciesForSector() for the whole decision:
+//
+//   1. The facility's OWN ARTCC transmitters, from NASR AFF.
+//   2. APPROACH/DEPARTURE frequencies, from NASR TWR - low altitude only,
+//      since that is the only altitude approach control works.
+//   3. The OVERLYING CENTRE, a last resort for a terminal sector that neither
+//      of the above reaches, and never for a foreign ARTCC.
 //
 // These are still CANDIDATES. Treat them as a shortlist to try on LiveATC,
 // not as the controlling frequency.
@@ -50,8 +57,18 @@ function loadTerminal() {
  * hand-maintained code map - the ATL polygon contains A80, and each ABA sector
  * finds its own local approach control. The code match is kept as a second tier
  * for sectors that sit next to their airport rather than over it.
+ *
+ * LOW band only. Every row here is an approach or departure frequency, so a
+ * candidate in the HIGH (24-34k) or SUPER (>=34k) band is wrong by
+ * construction - an aircraft at FL350 is not on approach control. Without this
+ * gate, 25 observed polygons took an approach frequency as their top candidate,
+ * among them Burlington VT approach for a SUPER-band sector over the Montreal
+ * FIR. An unknown band yields nothing here, matching rankCandidates(), whose
+ * BAND_STRATA lookup has no entry for one either.
  */
-function rankTerminal(facility, lat, lon, limit, polygon) {
+function rankTerminal(facility, lat, lon, band, limit, polygon) {
+    if (band !== 'LOW') return [];
+
     const scored = [];
     for (const r of loadTerminal()) {
         if (EXCLUDED(r.freq)) continue;
@@ -81,7 +98,11 @@ function rankTerminal(facility, lat, lon, limit, polygon) {
         .map(r => ({
             freq: r.freq,
             site: r.apt || r.facility,
-            stratum: r.use,
+            // `stratum` means an altitude stratum on every candidate, as it
+            // does for ARTCC rows; the TWR service type gets its own key rather
+            // than overloading it. Gated to LOW above, so this is accurate.
+            stratum: 'LOW',
+            use: r.use,
             center: r.facility,
             distanceNm: r.distanceNm,
             insideSector: r.insideSector,
@@ -205,7 +226,7 @@ export function candidateFrequenciesForSector(facility, sector, band, limit = 5,
     if (own.length) return own;
 
     // A terminal facility's own approach/departure frequencies, from NASR TWR.
-    const terminal = rankTerminal(facility, lat, lon, limit, polygon);
+    const terminal = rankTerminal(facility, lat, lon, band, limit, polygon);
     if (terminal.length) return terminal;
 
     // NASR's AFF data is ARTCC-only, so every terminal facility (PCT, N90, SCT,

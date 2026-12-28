@@ -71,14 +71,14 @@ instead of retrying.
 
 ## Known gaps
 
-- **Frequency candidates now reach 97.0% of observed sector-bands** (1,689 of
+- **Frequency candidates now reach 96.0% of observed sector-bands** (1,672 of
   1,741), measured against the committed `sectors.geojson`:
 
   | facility group | polygons | with a candidate |
   |---|---|---|
   | US ARTCCs | 1,357 | **100%** (82% with a transmitter inside the polygon) |
-  | terminal (TRACON, approach) | 310 | **100%** |
-  | Canadian FIRs (ZYZ, ZUL, ZQM, ZVR, ZWG, ZEG) | 74 | 30% — see below |
+  | terminal (TRACON, approach) | 310 | **99.7%** |
+  | Canadian FIRs (ZYZ, ZUL, ZQM, ZVR, ZWG, ZEG) | 74 | 8% — see below |
 
   Terminal facilities used to be a flat 0%. NASR's AFF file, which
   `buildFaaFrequencies.js` reads, covers ARTCCs only, so PCT, N90, SCT and the
@@ -96,11 +96,21 @@ instead of retrying.
   Where a candidate's owning facility differs from the sector's own code, the UI
   shows it beside the frequency.
 
-  The Canadian 30% is entirely border sectors that physically contain a US
-  approach control. That is a real transmitter in that airspace, so it is
-  offered; NAV CANADA's own frequencies are not in NASR at all.
+  Approach frequencies are offered in the **LOW band only** (below 24,000 ft).
+  Every row in that table is an approach or departure frequency, so a candidate
+  in the HIGH or SUPER band is wrong by construction — an aircraft at FL350 is
+  not on approach control. Gating it costs a percentage point of headline
+  coverage (97.0% → 96.0%) and removes 25 confidently wrong answers, among them
+  Burlington VT approach for a sector over the Montreal FIR at FL350+. Eight of
+  those fall through to a band-correct overlying centre; the other 17 honestly
+  get nothing.
 
-  The last resort, for the 15 polygons that neither tier reaches, is the
+  That gate is also most of why the Canadian figure is only 8%: what remains is
+  low-altitude border sectors that physically contain a US approach control,
+  which is a real transmitter in that airspace. NAV CANADA's own frequencies are
+  not in NASR at all.
+
+  The last resort, for the 23 polygons that neither tier reaches, is the
   **overlying ARTCC** — the centre whose observed airspace contains that sector
   at the same altitude band. Those carry `basis: overlying-center-*` and the UI
   draws them dashed, because they cover the same airspace but are not that
