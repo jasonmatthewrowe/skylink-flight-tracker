@@ -160,6 +160,15 @@ SWIM fields. Data goes to `/mnt/user/appdata/skylink`, and the Docker tab's
 update check follows the `:latest` tag that CI publishes on every push to the
 default branch.
 
+Two one-time steps before Unraid can pull it:
+
+1. **Make the GHCR package public.** New packages are private, so an anonymous
+   pull gets a 403. Set it at *Profile -> Packages -> skylink -> Package
+   settings -> Change visibility*. The alternative is a `docker login ghcr.io`
+   on the Unraid box with a read:packages token.
+2. **Merge to the default branch**, since `:latest` is only tagged there. Until
+   then, pull a branch or `sha-` tag instead.
+
 The image installs nothing with `apt`. The JRE is copied from the official
 Temurin image, the healthcheck is a Node script rather than `curl`, and
 `setpriv` (already in the Debian base) drops to `PUID`/`PGID` in place of

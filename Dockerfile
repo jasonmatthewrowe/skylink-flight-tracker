@@ -10,7 +10,7 @@
 #
 # The image installs nothing with apt. The JRE is copied from the official
 # Temurin image and the three things apt used to provide are gone:
-#   curl   -> the healthcheck is a Node one-liner against the API it guards.
+#   curl   -> the healthcheck is a Node script against the API it guards.
 #   gosu   -> setpriv, already in the Debian base, drops to PUID/PGID.
 #   JRE    -> COPY --from, so there is no package name to get wrong and no
 #             dependence on a Debian mirror being reachable at build time.
