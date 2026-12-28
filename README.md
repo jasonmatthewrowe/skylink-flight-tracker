@@ -71,10 +71,32 @@ instead of retrying.
 
 ## Known gaps
 
-- **Sector frequencies cover ~17% of live sectors.** `VATSpy.dat` dropped its
-  `[ATC]` section upstream, so frequencies now come only from the partial
-  table in `backend/data/faaFrequencies.js`. Sectors still resolve; many just
-  have no frequency.
+- **Frequency candidates now reach 95.7% of observed sector-bands** (1,666 of
+  1,741), measured against the committed `sectors.geojson`:
+
+  | facility group | polygons | with a candidate |
+  |---|---|---|
+  | US ARTCCs | 1,357 | **100%** (82.1% with a transmitter inside the polygon) |
+  | terminal (TRACON, approach) | 310 | **99.7%**, via the overlying ARTCC |
+  | Canadian FIRs (ZYZ, ZUL, ZQM, ZVR, ZWG, ZEG) | 74 | 0% — see below |
+
+  Terminal facilities used to be a flat 0%: NASR's AFF data is ARTCC-only, so
+  PCT, N90, SCT and the ~150 approach controls named after their airport matched
+  nothing at all. They now fall back to the **overlying ARTCC** — the centre
+  whose observed airspace contains that sector, at the same altitude band. Those
+  candidates carry `basis: overlying-center-*` and a `center` field, and the UI
+  draws them dashed, because they cover the same airspace but are *not* the
+  terminal controller's own frequency. Getting those requires NASR's terminal
+  communications data, which is a separate FAA file.
+
+  The fallback deliberately does **not** apply to foreign ARTCCs. Their sectors
+  overlap US centre airspace along the border, so it would hand back Cleveland
+  Centre for a sector over Ontario — an answer that looks right and is not. NAV
+  CANADA frequencies are not in NASR, so an empty list is the honest result.
+
+  `VATSpy.dat` dropped its `[ATC]` section upstream, so the hand-written table
+  in `backend/data/faaFrequencies.js` (~17% of sectors) is now largely
+  superseded by the NASR containment ranking below.
 - `backend/data/ZKC.sct2` is referenced by `server.js` but absent, and
   `ZLA.sct2` is empty, so sct2 sub-sector geometry is effectively unused.
 - **The observatory is one 3.8 h daytime window** (16:00–19:00 UTC). Sectors
@@ -88,7 +110,7 @@ instead of retrying.
   shortlist of frequencies to have open, not an answer.
 - NASR publishes no sector→frequency mapping, so frequencies are inferred, not
   looked up. Candidates are ranked by containment first - a transmitter inside
-  the sector's own observed polygon, which covers 80% of centre sector-bands -
+  the sector's own observed polygon, which covers 82% of US centre sector-bands -
   then by distance to the centroid for the rest. Containment changes the top
   pick for ~10% of centre sector-bands versus ranking by distance alone. They
   remain candidates, not the working frequency.

@@ -323,20 +323,32 @@ function NextSectorPanel({ nextSectors, band }) {
               }}>NEW CENTER</span>
             )}
 
-            {/* Frequencies to pre-tune, nearest to that sector's own centroid */}
+            {/* Frequencies to pre-tune, nearest to that sector's own centroid.
+                A terminal sector (TRACON, approach) has no FAA frequency data of
+                its own, so these fall back to the overlying ARTCC. Those are
+                drawn dimmer and dashed, and say so on hover: they cover the same
+                airspace but are not the terminal controller's own frequency. */}
             {p.frequencies?.length > 0 && (
               <span style={{ display: 'inline-flex', gap: '6px', alignItems: 'center', marginLeft: 'auto', flexWrap: 'wrap' }}>
-                {p.frequencies.map(f => (
-                  <a key={f.freq}
-                    href={`https://www.liveatc.net/search/f.php?freq=${encodeURIComponent(f.freq)}`}
-                    target="_blank" rel="noopener noreferrer"
-                    title={`${f.site || ''} — search LiveATC for ${f.freq} MHz`}
-                    style={{
-                      fontFamily: 'monospace', fontSize: '0.8rem', color: '#38bdf8',
-                      textDecoration: 'none', border: '1px solid rgba(56,189,248,0.3)',
-                      borderRadius: '4px', padding: '2px 7px',
-                    }}>{f.freq}</a>
-                ))}
+                {p.frequencies.map(f => {
+                  const overlying = String(f.basis || '').startsWith('overlying-center');
+                  const where = f.site ? `${f.site}${f.center ? ` (${f.center})` : ''}` : f.center || '';
+                  return (
+                    <a key={f.freq}
+                      href={`https://www.liveatc.net/search/f.php?freq=${encodeURIComponent(f.freq)}`}
+                      target="_blank" rel="noopener noreferrer"
+                      title={overlying
+                        ? `${where} — overlying centre, not this sector's own frequency. Search LiveATC for ${f.freq} MHz`
+                        : `${where} — search LiveATC for ${f.freq} MHz`}
+                      style={{
+                        fontFamily: 'monospace', fontSize: '0.8rem',
+                        color: overlying ? '#7dd3fc99' : '#38bdf8',
+                        textDecoration: 'none',
+                        border: `1px ${overlying ? 'dashed' : 'solid'} rgba(56,189,248,${overlying ? 0.2 : 0.3})`,
+                        borderRadius: '4px', padding: '2px 7px',
+                      }}>{f.freq}{overlying && f.center ? <span style={{ fontSize: '0.62rem', marginLeft: '4px', opacity: 0.75 }}>{f.center}</span> : null}</a>
+                  );
+                })}
               </span>
             )}
           </div>
@@ -345,7 +357,9 @@ function NextSectorPanel({ nextSectors, band }) {
 
       <p style={{ margin: '10px 0 0 0', fontSize: '0.7rem', color: '#6b7280' }}>
         Frequencies are the nearest same-stratum FAA transmitters to each predicted sector and may not be
-        the working frequency. Links search LiveATC; coverage there is volunteer-run and incomplete.
+        the working frequency. Dashed entries are the overlying ARTCC's, shown where the sector is a
+        terminal facility that FAA data gives no frequency of its own — same airspace, different
+        controller. Links search LiveATC; coverage there is volunteer-run and incomplete.
       </p>
     </div>
   );

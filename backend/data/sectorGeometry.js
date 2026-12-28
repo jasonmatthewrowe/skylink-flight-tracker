@@ -117,6 +117,32 @@ export function containsPoint(polygon, lon, lat) {
     }
 }
 
+/**
+ * Which ARTCC's observed airspace contains this point.
+ *
+ * Terminal facilities (TRACONs, approach controls) have observed polygons of
+ * their own but no rows in the NASR ARTCC frequency table, so they would
+ * otherwise get an empty candidate list. The overlying centre is a real,
+ * checkable answer for the same airspace at the same altitude - not the
+ * terminal controller's own frequency, and labelled as such by the caller.
+ *
+ * Prefers a polygon in the same altitude band, then any band, since a terminal
+ * sector's band does not always have an exact centre counterpart.
+ */
+export function overlyingCenter(lon, lat, band) {
+    if (lat == null || lon == null) return null;
+    load();
+    const isCenter = f => /^Z[A-Z]{2}$/.test(f);
+    for (const key of [band, null]) {
+        const pool = key ? (byBand.get(key) || []) : (geo?.features || []);
+        for (const f of pool) {
+            if (!isCenter(f.properties.facility)) continue;
+            if (containsPoint(f, lon, lat)) return f.properties.facility;
+        }
+    }
+    return null;
+}
+
 /** Coverage summary, for /api/sectors/meta. */
 export function summary() {
     load();

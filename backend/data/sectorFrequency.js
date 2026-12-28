@@ -7,9 +7,11 @@
 // Two signals, strongest first:
 //
 //   1. CONTAINMENT - the transmitter sits inside the sector's own observed
-//      polygon. 84% of centre sectors contain at least one same-centre
+//      polygon. 82% of US centre sector-bands contain at least one same-centre
 //      transmitter, and a site inside the airspace is a far better bet than
 //      one merely close to its middle.
+//   3. OVERLYING CENTRE - a last resort for terminal facilities, which AFF does
+//      not cover at all. See candidateFrequenciesForSector().
 //   2. DISTANCE - nearest to the sector centroid, used to rank within the
 //      contained set and as the fallback for the other 16%.
 //
@@ -18,7 +20,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { getPolygon, getCentroid, containsPoint } from './sectorGeometry.js';
+import { getPolygon, getCentroid, containsPoint, overlyingCenter } from './sectorGeometry.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -58,7 +60,7 @@ function nm(aLat, aLon, bLat, bLon) {
  * Rank and shape candidates. `polygon` is optional; when given, transmitters
  * inside it are promoted above everything outside regardless of distance.
  */
-function rankCandidates(center, lat, lon, band, limit, polygon) {
+function rankCandidates(center, lat, lon, band, limit, polygon, overlying = false) {
     const strata = BAND_STRATA[band] || [];
     const rows = load().filter(r =>
         r.center === center && r.lat != null && strata.includes(r.stratum) && !EXCLUDED(r.freq));
@@ -86,9 +88,15 @@ function rankCandidates(center, lat, lon, band, limit, polygon) {
             freq: r.freq,
             site: r.site,
             stratum: r.stratum,
+            // Which centre the transmitter belongs to. Always reported, because
+            // an overlying-centre candidate must not read as the terminal
+            // facility's own frequency.
+            center: r.center,
             distanceNm: r.distanceNm,
             insideSector: r.insideSector,
-            basis: r.insideSector ? 'inside-sector' : 'nearest',
+            basis: overlying
+                ? (r.insideSector ? 'overlying-center-inside-sector' : 'overlying-center-nearest')
+                : (r.insideSector ? 'inside-sector' : 'nearest'),
             // A link, not a fetch. LiveATC is never accessed by this app.
             liveAtcSearch: `https://www.liveatc.net/search/f.php?freq=${r.freq}`
         }));
@@ -126,5 +134,27 @@ export function candidateFrequenciesForSector(facility, sector, band, limit = 5,
     const centroid = getCentroid(facility, sector, band);
     const lat = centroid ? centroid[1] : fallback.lat;
     const lon = centroid ? centroid[0] : fallback.lon;
-    return rankCandidates(facility, lat, lon, band, limit, polygon);
+
+    const own = rankCandidates(facility, lat, lon, band, limit, polygon);
+    if (own.length) return own;
+
+    // NASR's AFF data is ARTCC-only, so every terminal facility (PCT, N90, SCT,
+    // and the ~150 approach controls named after their airport) matches nothing
+    // and gets an empty list - 310 of 1,741 observed polygons, measured. The
+    // overlying centre covers the same airspace at the same altitude, so its
+    // transmitters inside this polygon are a real shortlist to try, as long as
+    // nothing pretends they are the terminal controller's own frequency: the
+    // basis says `overlying-center-*` and `center` names the ARTCC.
+    //
+    // Terminal facilities only. A foreign ARTCC (ZYZ Toronto, ZUL Montreal,
+    // ZQM, ZVR, ZWG, ZEG) also matches nothing, but its sectors overlap US
+    // centre airspace along the border, so this would hand back Cleveland
+    // Centre for a sector over Ontario - an answer that looks right and is not.
+    // NAV CANADA frequencies are not in NASR, so the honest result there is an
+    // empty list.
+    if (/^Z[A-Z]{2}$/.test(facility)) return own;
+
+    const over = overlyingCenter(lon, lat, band);
+    if (!over || over === facility) return own;
+    return rankCandidates(over, lat, lon, band, limit, polygon, true);
 }
