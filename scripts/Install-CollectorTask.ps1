@@ -11,15 +11,19 @@
     A scheduled task fixes that properly: it survives the window being closed,
     restarts itself on failure, and starts again at logon after a reboot.
 
-    Run once. Needs no administrator rights.
+    The task is built with the ScheduledTasks cmdlets rather than hand-written
+    task XML, so the schema is PowerShell's problem rather than ours. No
+    -Principal is passed: supplying one with an explicit UserId makes
+    Register-ScheduledTask return "Access is denied" (0x80070005) unless the
+    session is elevated. Omitting it registers the task for the current user,
+    which is what we want anyway.
+
+    Run once, from a normal PowerShell window. Needs no administrator rights,
+    but DOES need to run outside a sandboxed/automated shell - creating a
+    scheduled task is a system write that such shells block.
 
 .PARAMETER TaskName
     Name to register. Default "SkyLink Collector".
-
-.PARAMETER AtStartup
-    Also trigger at system startup, not just at logon. This requires the task
-    to run whether or not you are signed in, which Windows will prompt you to
-    supply a password for. Omit it for the simpler logon-only trigger.
 
 .PARAMETER Remove
     Unregister the task instead of creating it.
@@ -33,7 +37,6 @@
 [CmdletBinding()]
 param(
     [string] $TaskName = 'SkyLink Collector',
-    [switch] $AtStartup,
     [switch] $Remove
 )
 
@@ -61,19 +64,14 @@ Write-Host "  runs : $target"
 Write-Host "  in   : $repoRoot"
 Write-Host ""
 
-$action = New-ScheduledTaskAction -Execute $target -WorkingDirectory $repoRoot
+$action  = New-ScheduledTaskAction -Execute $target -WorkingDirectory $repoRoot
+$trigger = New-ScheduledTaskTrigger -AtLogOn
 
-$triggers = @(New-ScheduledTaskTrigger -AtLogOn)
-if ($AtStartup) { $triggers += New-ScheduledTaskTrigger -AtStartup }
-
-# LogonType Interactive keeps this password-free (the XML spelling is
-# "InteractiveToken", but the cmdlet enum is "Interactive"). StartWhenAvailable
-# catches up if the machine was asleep; the battery settings stop Windows
-# pausing a laptop collector; PT0S removes the default 3-day execution limit,
-# since the collector is meant to run indefinitely.
-$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" `
-    -LogonType Interactive -RunLevel Limited
-
+# StartWhenAvailable catches up a trigger missed while the machine was asleep.
+# The battery switches stop Windows pausing the collector on a laptop.
+# ExecutionTimeLimit Zero removes the default 3-day cap; this runs indefinitely.
+# RestartInterval/RestartCount are the point of the exercise: if the collector
+# process dies, Task Scheduler brings it back a minute later.
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
@@ -84,21 +82,36 @@ $settings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -MultipleInstances IgnoreNew
 
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers `
-    -Principal $principal -Settings $settings -Force | Out-Null
+try {
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+        -Settings $settings -Description 'SkyLink SWIM sector observatory collector.' `
+        -Force | Out-Null
+} catch {
+    Write-Host ""
+    Write-Host "Could not register the task: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host ""
+    Write-Host "'Access is denied' here usually means this shell cannot make system"
+    Write-Host "changes - sandboxed or automated shells block creating scheduled tasks."
+    Write-Host "Run this script from a normal PowerShell window instead."
+    exit 1
+}
 
 Write-Host "Registered. Starting it now..."
 Start-ScheduledTask -TaskName $TaskName
-Start-Sleep -Seconds 3
+Start-Sleep -Seconds 4
 
 $t = Get-ScheduledTask -TaskName $TaskName
 $i = $t | Get-ScheduledTaskInfo
 Write-Host ""
 Write-Host ("  state       : {0}" -f $t.State)
 Write-Host ("  last run    : {0}" -f $i.LastRunTime)
-Write-Host ("  last result : {0}" -f $i.LastTaskResult)
+Write-Host ("  last result : {0}  (0 = OK)" -f $i.LastTaskResult)
 Write-Host ""
-Write-Host "The collector now starts at logon and restarts itself on failure."
+if ($t.State -eq 'Running') {
+    Write-Host "Collector is running. It now starts at logon and restarts on failure."
+} else {
+    Write-Host "Task registered but not in the Running state - check the log below."
+}
 Write-Host "  stop     : Stop-ScheduledTask  -TaskName '$TaskName'"
 Write-Host "  start    : Start-ScheduledTask -TaskName '$TaskName'"
 Write-Host "  remove   : powershell -ExecutionPolicy Bypass -File scripts\Install-CollectorTask.ps1 -Remove"
