@@ -57,7 +57,15 @@ export function graphAvailable() {
 
 export function graphMeta() {
     load();
-    return graph ? { generated: graph.generated, window: graph.window, ...graph.source } : null;
+    if (!graph) return null;
+    // `sectors` is the node count, which is what tells you whether the graph can
+    // answer anything; graph.source carries the build's own counts.
+    return {
+        generated: graph.generated,
+        window: graph.window,
+        sectors: Object.keys(graph.nodes || {}).length,
+        ...graph.source
+    };
 }
 
 /**

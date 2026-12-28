@@ -41,3 +41,6 @@ logs
 .vscode
 .idea
 .claude
+
+# Diagnostics the Solace jar used to write before its logging was redirected.
+backend/log

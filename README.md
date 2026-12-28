@@ -144,13 +144,33 @@ supervises the Java SWIM consumer as a child process.
 
 ```bash
 cp .env.example .env        # add your SCDS queue credentials
-docker compose up -d --build
+docker compose up -d        # pulls ghcr.io/jasonmatthewrowe/skylink:latest
 curl localhost:3001/api/health
+```
+
+Build it from this tree instead with `docker compose up -d --build`. To update:
+
+```bash
+docker compose pull && docker compose up -d
 ```
 
 For Unraid, import `docker/skylink.unraid.xml` as a user template (or copy it to
 `/boot/config/plugins/dockerMan/templates-user/my-SkyLink.xml`) and fill in the
-SWIM fields. Data goes to `/mnt/user/appdata/skylink`.
+SWIM fields. Data goes to `/mnt/user/appdata/skylink`, and the Docker tab's
+update check follows the `:latest` tag that CI publishes on every push to the
+default branch.
+
+The image installs nothing with `apt`. The JRE is copied from the official
+Temurin image, the healthcheck is a Node script rather than `curl`, and
+`setpriv` (already in the Debian base) drops to `PUID`/`PGID` in place of
+`gosu`. That removes the three packages the build used to depend on, so it does
+not break when a Debian mirror is unreachable and there is no package name to
+get wrong. Behind a proxy that terminates TLS with its own CA, pass the CA at
+build time so `npm` trusts it — build-only, never baked into the image:
+
+```bash
+docker build --secret id=ca_bundle,src=/path/to/ca.crt -t skylink .
+```
 
 ### Why storage needed redesigning first
 
@@ -202,19 +222,65 @@ continuously is what closes that coverage gap. Both jobs are env-configurable
 and can be disabled with `0`. `POST /api/rebuild` triggers one immediately
 (local-only unless `ALLOW_REMOTE_REBUILD=true`).
 
+A rebuild is **staged, checked, then swapped**, because both artifacts are
+served live and they are a matched pair. The new map and graph are built beside
+the current ones and only renamed into place if both builds succeed, both parse,
+and the map has not collapsed to under `REBUILD_MIN_POLYGON_RATIO` (default
+`0.5`) of what is currently served. Writing in place was observed to replace a
+1,741-polygon map with a 1-polygon one when the graph build failed afterwards —
+and still report failure. A rejected rebuild now costs freshness and nothing
+else; the reason lands in `maintenance.lastRebuildError`.
+
+### Staying connected
+
+The feed is supervised, because a container is expected to run for months and
+every failure has to be survivable without someone noticing it:
+
+- **Reconnects with backoff.** 5 s doubling to 5 min with jitter
+  (`SWIM_RETRY_MIN_SECONDS` / `SWIM_RETRY_MAX_SECONDS`), reset by a good connect.
+- **Retries causes it can name, slowly.** Rejected credentials (401), a disabled
+  queue (503) and a queue on the wrong broker (`NameNotFound`) each print a full
+  diagnosis once, then retry up to `SWIM_BLOCKED_RETRY_MAX_MINUTES` (30) apart.
+  Earlier these stopped the consumer for good, which is the wrong call for a
+  long-running service: all three are repaired *elsewhere* — a password fixed in
+  the portal, FAA re-enabling a lapsed queue, a corrected `SWIM_CLIENT_URL` — and
+  a process that has given up needs a human to spot it first.
+- **Restarts a wedged consumer.** The Solace client retries internally and can
+  sit on a half-open socket with no error ever surfacing; the messages simply
+  stop. `SWIM_STALL_MINUTES` (15, `0` disables) kills and respawns a child that
+  is connected but silent. SFDPS carries US-wide traffic around the clock, so
+  real silence is a wedge, not a lull.
+
 ### Health
 
-`GET /api/health` reports 200 only while the feed is actually delivering, and
-503 once observations go stale (`HEALTH_STALE_FEED_SECONDS`, default 300). The
-process being up is not the failure mode worth watching — the API answers
-perfectly well with a dead SWIM connection.
+`GET /api/health` has three outcomes, because an unconfigured container is not a
+broken one:
+
+| status | code | means |
+|---|---|---|
+| `ok` | 200 | the feed is delivering, or still inside `HEALTH_BOOT_GRACE_SECONDS` (180) |
+| `idle` | 200 | no SWIM credentials set — serving the collected map is all it was asked to do |
+| `degraded` | 503 | credentials are set but the feed has gone stale (`HEALTH_STALE_FEED_SECONDS`, 300) |
+
+The process being up is not the failure mode worth watching — the API answers
+perfectly well with a dead SWIM connection. `reason` carries the supervisor's own
+diagnosis and the healthcheck prints it, so `docker inspect` shows the cause
+rather than an exit code. The full supervisor state (phase, attempts, what it is
+blocked by, seconds to the next retry) is under `swim`.
+
+Note that 503 marks the container unhealthy; Docker does not restart on health
+alone. Recovery is the supervisor's job above. Point an autoheal sidecar at it
+if you want a process-level restart as well.
 
 ### Notes
 
 - Needs **Node >= 22.14** (for the built-in `node:sqlite`) and **a JRE** (for
-  the Solace client jar). The jar's bytecode targets Java 5, so any modern JRE
-  works; the image installs Debian's headless JDK 17 and `.dockerignore`
-  excludes the 121 MB JRE bundled for Windows development.
+  the Solace client jar). The image copies Temurin 21, which the jar is verified
+  to run on; `.dockerignore` excludes the JRE bundled for Windows development.
+- The jar's own log4j config appends to a rolling `./log/messages.log`, which is
+  unwritable in the container and 100 MB x 10 files where it is writable. Its
+  logging is redirected to stderr (`backend/data/log4j2-stderr.xml`) — stderr
+  specifically, since stdout carries the SFDPS XML.
 - The Windows scheduled task (`scripts/Install-CollectorTask.ps1`) is for
   running on Windows. In a container the restart policy replaces it, and the
   orphaned-process problem goes away because stopping a container kills the

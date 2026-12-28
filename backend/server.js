@@ -5,7 +5,7 @@ import fs from 'fs';
 import * as turf from '@turf/turf';
 import * as cheerio from 'cheerio';
 import { parseSct2File } from './sct2Parser.js';
-import { startSwimConsumer, stopSwimConsumer, flightSectorCache, timestampCache } from './swimConsumer.js';
+import { startSwimConsumer, stopSwimConsumer, swimStatus, flightSectorCache, timestampCache } from './swimConsumer.js';
 import { getLiveAtcUrl } from './data/liveatcFeeds.js';
 import { getFaaFrequency, getTraconFrequency } from './data/faaFrequencies.js';
 import { candidateFrequencies, candidateFrequenciesForSector } from './data/sectorFrequency.js';
@@ -511,23 +511,60 @@ app.get('/api/handoffs', (req, res) => {
 });
 
 // ---------------------------------------------------------------- health
-// A container needs a cheap, dependency-free liveness signal. "Healthy" here
-// means the SWIM feed is actually delivering: the process can be up, the port
-// open and the API answering while the feed is dead, which is the failure that
-// matters. Returns 503 so Docker's HEALTHCHECK can restart us.
+// A container needs a cheap, dependency-free liveness signal, and for this
+// service "up" is not the useful question: the process can be running, the port
+// open and the API answering perfectly while the SWIM feed is dead, which is
+// the failure that actually matters.
+//
+// Three outcomes, because an unconfigured container is not a broken one:
+//
+//   ok        the feed is delivering, or it is still inside the boot grace.
+//   idle      no SWIM credentials are set. 200: serving the collected map and
+//             API is exactly what this container was asked to do. The previous
+//             version answered 503 here, so an unconfigured container sat
+//             permanently unhealthy in the Unraid UI with nothing wrong.
+//   degraded  credentials are set but the feed has gone stale. 503, with the
+//             supervisor's own diagnosis in `reason`, which the HEALTHCHECK
+//             prints so `docker inspect` shows the cause and not just a code.
+//
+// 503 marks the container unhealthy; it does not restart it (Docker never
+// restarts on health alone). Recovery is the SWIM supervisor's job: it retries
+// with backoff and restarts a wedged child by itself, so this endpoint only has
+// to report. Point an autoheal sidecar at it if you want a process-level
+// restart too.
 const STALE_FEED_MS = Number(process.env.HEALTH_STALE_FEED_SECONDS || 300) * 1000;
+const BOOT_GRACE_MS = Number(process.env.HEALTH_BOOT_GRACE_SECONDS || 180) * 1000;
 
 app.get('/api/health', (req, res) => {
     let obs = null;
     try { obs = observatoryStats(); } catch { /* db may not be open yet */ }
 
-    const lastTs = obs?.lastTs || null;
+    const swim = swimStatus();
+    const lastTs = obs?.lastTs || swim.lastMessageAt || null;
     const feedAgeMs = lastTs ? Date.now() - lastTs : null;
-    const booting = process.uptime() < 120;
+    const booting = process.uptime() * 1000 < BOOT_GRACE_MS;
     const feedOk = feedAgeMs != null && feedAgeMs < STALE_FEED_MS;
 
+    let status, reason = null;
+    if (!swim.configured) {
+        status = 'idle';
+        reason = swim.lastError?.detail || 'no SWIM credentials configured';
+    } else if (feedOk) {
+        status = 'ok';
+    } else if (booting) {
+        status = 'ok';
+        reason = 'within boot grace, waiting for the first message';
+    } else {
+        status = 'degraded';
+        reason = swim.blockedBy ? `feed blocked: ${swim.blockedBy}`
+               : swim.phase === 'no-java' ? 'no Java runtime for the SWIM consumer'
+               : feedAgeMs == null ? `no message yet (phase ${swim.phase})`
+               : `last message ${Math.round(feedAgeMs / 1000)}s ago (phase ${swim.phase})`;
+    }
+
     const body = {
-        status: feedOk || booting ? 'ok' : 'degraded',
+        status,
+        reason,
         uptimeSeconds: Math.round(process.uptime()),
         feed: {
             lastObservation: lastTs ? new Date(lastTs).toISOString() : null,
@@ -535,6 +572,7 @@ app.get('/api/health', (req, res) => {
             staleAfterSeconds: STALE_FEED_MS / 1000,
             flightsTracked: flightSectorCache?.size ?? null
         },
+        swim,
         observatory: obs && {
             rawRows: obs.rawRows, cells: obs.cells, edges: obs.edges,
             megabytes: obs.megabytes, retentionHours: obs.retentionHours, grid: obs.grid
@@ -545,7 +583,7 @@ app.get('/api/health', (req, res) => {
         },
         maintenance: maintenanceState()
     };
-    res.status(body.status === 'ok' ? 200 : 503).json(body);
+    res.status(status === 'degraded' ? 503 : 200).json(body);
 });
 
 // Trigger a rebuild without waiting for the schedule. Local-only by default:

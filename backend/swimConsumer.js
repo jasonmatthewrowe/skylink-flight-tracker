@@ -3,13 +3,19 @@ import { spawn } from 'child_process';
 import * as cheerio from 'cheerio';
 import path from 'path';
 import fs from 'fs';
+import { fileURLToPath } from 'url';
 import { recordObservation } from './observatory.js';
 
 // In-memory cache: Maps Flight Callsign to Active Sector String
 export const flightSectorCache = new Map();
 export const timestampCache = new Map();
 export const latestSwimEvents = [];
-const CACHE_FILE = './data/flightCache.json';
+// The warm cache lives beside the database on the data volume, not next to
+// the source. In a container /app is root-owned and the process runs as
+// PUID:PGID, so a write under ./data was silently failing every minute and the
+// cache never survived a restart.
+const DATA_DIR = process.env.SKYLINK_DATA_DIR || 'data';
+const CACHE_FILE = path.join(DATA_DIR, 'flightCache.json');
 
 // FAA SWIM facility code → human-readable name
 // These are the cryptic 3-letter codes the FAA uses internally in SFDPS messages
@@ -126,6 +132,131 @@ function startHeartbeat() {
 /** The spawned Java consumer, so it can be stopped with the process. */
 let swimChild = null;
 
+const envNum = (name, d) => {
+    const v = Number(process.env[name]);
+    return Number.isFinite(v) && v >= 0 ? v : d;
+};
+
+/**
+ * Supervisor tuning. A container is expected to run for months, so every
+ * failure has to be survivable without someone noticing and restarting it.
+ */
+const RETRY_MIN_MS     = envNum('SWIM_RETRY_MIN_SECONDS', 5) * 1000;
+const RETRY_MAX_MS     = envNum('SWIM_RETRY_MAX_SECONDS', 300) * 1000;
+/** Diagnosed causes are fixed elsewhere (portal, FAA ticket, env var), so they
+ *  are retried slowly rather than never — see scheduleRestart(). */
+const BLOCKED_MIN_MS   = envNum('SWIM_BLOCKED_RETRY_MIN_MINUTES', 2) * 60_000;
+const BLOCKED_MAX_MS   = envNum('SWIM_BLOCKED_RETRY_MAX_MINUTES', 30) * 60_000;
+/** Kill a child that is connected but has gone quiet for this long. SFDPS
+ *  carries US-wide traffic around the clock, so real silence means a wedged
+ *  socket, not a lull. 0 disables the watchdog. */
+const STALL_MS         = envNum('SWIM_STALL_MINUTES', 15) * 60_000;
+
+/**
+ * Observable state of the feed, surfaced by /api/health. Without this a
+ * container stuck in a retry loop looks identical to one that is merely idle.
+ */
+export const swimState = {
+    configured: false,
+    /** stopped | starting | connected | retrying | blocked | no-java | stopping */
+    phase: 'stopped',
+    connectedAt: null,
+    lastMessageAt: null,
+    lastExitAt: null,
+    lastExitCode: null,
+    /** The diagnosed cause, if the broker named one: auth-401, 503, not-found. */
+    blockedBy: null,
+    lastError: null,
+    attempts: 0,
+    starts: 0,
+    stallRestarts: 0,
+    nextRetryAt: null
+};
+
+let retryTimer = null;
+let stallTimer = null;
+let stopping = false;
+/** Consecutive failures, reset by a successful connect. Drives the backoff. */
+let failures = 0;
+/** Causes already explained in full, so the long message prints once. */
+const explained = new Set();
+
+function clearTimers() {
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    if (stallTimer) { clearInterval(stallTimer); stallTimer = null; }
+}
+
+/**
+ * Back off exponentially with jitter. Two ladders: a fast one for transient
+ * trouble (a dropped socket, a DNS blip while the NAS is still booting) and a
+ * slow one for a cause the broker has already named.
+ *
+ * Nothing is permanent. The previous version stopped reconnecting for good on
+ * 401, 503 and NameNotFound, which is wrong for a long-running service: all
+ * three are repaired somewhere else — a password corrected in the portal, FAA
+ * re-enabling a lapsed queue, a corrected SWIM_CLIENT_URL — and when the repair
+ * lands the feed should come back by itself. A process that has given up needs
+ * a human to spot it first, and a subscription dies after 60 days of exactly
+ * that. The diagnosis still prints in full the first time, and the state stays
+ * visible in /api/health so the container reads unhealthy throughout.
+ */
+function scheduleRestart(reason) {
+    if (stopping) return;
+
+    const blocked = !!swimState.blockedBy;
+    const [min, max] = blocked ? [BLOCKED_MIN_MS, BLOCKED_MAX_MS] : [RETRY_MIN_MS, RETRY_MAX_MS];
+    const backoff = Math.min(max, min * 2 ** Math.min(failures, 10));
+    const delay = Math.round(backoff * (0.8 + Math.random() * 0.4));   // +/-20% jitter
+
+    swimState.phase = blocked ? 'blocked' : 'retrying';
+    swimState.nextRetryAt = Date.now() + delay;
+
+    const secs = Math.round(delay / 1000);
+    const when = secs >= 120 ? `${Math.round(secs / 60)} min` : `${secs}s`;
+    console.log(`[SWIM] ${reason}; reconnecting in ${when} (attempt ${swimState.attempts + 1}` +
+                `${blocked ? `, blocked by ${swimState.blockedBy}` : ''})`);
+
+    retryTimer = setTimeout(() => { retryTimer = null; startSwimConsumer(); }, delay);
+    retryTimer.unref?.();
+}
+
+/**
+ * Restart a child that is alive but no longer delivering. The Solace client
+ * retries internally and can sit on a half-open socket indefinitely, in which
+ * case nothing above ever sees an error — the messages just stop.
+ */
+function startStallWatchdog() {
+    if (stallTimer || STALL_MS <= 0) return;
+    stallTimer = setInterval(() => {
+        if (stopping || !swimChild || swimState.phase !== 'connected') return;
+        const since = swimState.lastMessageAt || swimState.connectedAt;
+        if (!since || Date.now() - since < STALL_MS) return;
+
+        const quietMin = Math.round((Date.now() - since) / 60_000);
+        console.error(`[SWIM] no messages for ${quietMin} min - restarting the consumer`);
+        swimState.stallRestarts++;
+        swimState.lastError = { name: 'stalled', at: Date.now(), detail: `${quietMin} min without a message` };
+        try { swimChild.kill('SIGKILL'); } catch { /* already gone */ }
+    }, Math.max(60_000, Math.round(STALL_MS / 5)));
+    stallTimer.unref?.();
+}
+
+/** A snapshot for /api/health, with the clock-dependent bits resolved. */
+export function swimStatus() {
+    const now = Date.now();
+    return {
+        ...swimState,
+        feedAgeSeconds: swimState.lastMessageAt ? Math.round((now - swimState.lastMessageAt) / 1000) : null,
+        retryInSeconds: swimState.nextRetryAt ? Math.max(0, Math.round((swimState.nextRetryAt - now) / 1000)) : null,
+        config: {
+            retryMinSeconds: RETRY_MIN_MS / 1000,
+            retryMaxSeconds: RETRY_MAX_MS / 1000,
+            blockedRetryMaxMinutes: BLOCKED_MAX_MS / 60_000,
+            stallMinutes: STALL_MS / 60_000
+        }
+    };
+}
+
 /**
  * Locate a Java runtime: JAVA_HOME, then a JRE bundled under backend/jre11/,
  * then whatever `java` is on PATH. Returns null if none is usable.
@@ -155,35 +286,75 @@ function resolveJava() {
     return null;
 }
 
-/** Stop the Java consumer. Called on container shutdown so it is not orphaned. */
+/**
+ * Stop the Java consumer. Called on container shutdown so it is not orphaned,
+ * and it must also cancel the pending retry: otherwise a restart timer fires
+ * during shutdown and spawns a child nothing will ever reap.
+ */
 export function stopSwimConsumer() {
+    stopping = true;
+    swimState.phase = 'stopping';
+    clearTimers();
     if (!swimChild) return;
     try { swimChild.kill('SIGTERM'); } catch { /* already gone */ }
     swimChild = null;
 }
 
 export function startSwimConsumer() {
-    if (!process.env.SWIM_CLIENT_URL || !process.env.SWIM_QUEUE_NAME) {
-        console.warn("SWIM Consumer disabled: Missing credentials");
+    const required = ['SWIM_CLIENT_URL', 'SWIM_QUEUE_NAME', 'SWIM_USERNAME', 'SWIM_PASSWORD'];
+    const missing = required.filter(k => !process.env[k]);
+    if (missing.length) {
+        // Not an error state: a container with no subscription still serves the
+        // map and API from what is already collected. /api/health reports it as
+        // idle rather than degraded, so it does not sit permanently unhealthy.
+        swimState.configured = false;
+        swimState.phase = 'stopped';
+        swimState.lastError = { name: 'not-configured', at: Date.now(), detail: `missing ${missing.join(', ')}` };
+        console.warn(`SWIM Consumer disabled: missing ${missing.join(', ')}`);
         return;
     }
+    swimState.configured = true;
+    stopping = false;
 
     console.log(`Starting FAA SWIM TIBCO Proxy Consumer...`);
     startHeartbeat();
+    startStallWatchdog();
 
     const javaExe = resolveJava();
     if (!javaExe) {
+        swimState.phase = 'no-java';
+        swimState.lastError = { name: 'no-java', at: Date.now(), detail: 'no JRE on JAVA_HOME, jre11/ or PATH' };
         console.error('[SWIM] No Java runtime found. Set JAVA_HOME, put `java` on PATH,');
         console.error('[SWIM] or place a JRE under backend/jre11/. The Solace consumer needs one.');
         return;
     }
+
+    swimState.phase = 'starting';
+    swimState.attempts++;
+    swimState.nextRetryAt = null;
+    // Cleared per attempt: the broker re-reports a cause that still applies, so
+    // a fixed one stops pinning the feed to the slow retry ladder.
+    swimState.blockedBy = null;
 
     const user = process.env.SWIM_USERNAME.replace('@ops', '');
     // Spawned directly, with no shell and no bin/run wrapper: the wrapper was
     // cmd.exe-only, and going through a shell meant every -D value had to carry
     // its own quotes (windowsVerbatimArguments). Passing argv straight to java
     // works the same on Windows and Linux and needs no quoting at all.
+    // Absolute, so the child does not depend on the parent's working directory.
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const jarPath = path.join(here, 'lib', 'jumpstart-jar-with-dependencies.jar');
+    const log4jPath = path.join(here, 'data', 'log4j2-stderr.xml');
+
     const args = [
+        // The jar's bundled log4j config appends to a rolling ./log/messages.log,
+        // which in a container is an unwritable directory - every start emitted a
+        // wall of "Permission denied" and plugin stack traces, once per reconnect
+        // attempt. Where it can write, the policy is 100 MB x 10 files of
+        // diagnostics we already have on the process's own streams. Both property
+        // names are passed because log4j2 renamed it at 2.10.
+        `-Dlog4j2.configurationFile=${log4jPath}`,
+        `-Dlog4j.configurationFile=${log4jPath}`,
         `-DproviderUrl=${process.env.SWIM_CLIENT_URL}`,
         `-Dqueue=${process.env.SWIM_QUEUE_NAME}`,
         `-DconnectionFactory=${user}.CF`,
@@ -191,13 +362,17 @@ export function startSwimConsumer() {
         `-Dpassword=${process.env.SWIM_PASSWORD}`,
         '-Dvpn=FDPS',
         '-Doutput=com.harris.cinnato.outputs.StdoutOutput',
-        '-jar', path.join('lib', 'jumpstart-jar-with-dependencies.jar')
+        '-jar', jarPath
     ];
 
     const child = spawn(javaExe, args, { cwd: process.cwd() });
     swimChild = child;
+    swimState.starts++;
 
-    child.on('error', (err) => console.error('SWIM Proxy Spawn Error: ', err));
+    child.on('error', (err) => {
+        swimState.lastError = { name: 'spawn-failed', at: Date.now(), detail: err.message };
+        console.error('SWIM Proxy Spawn Error: ', err);
+    });
 
     let xmlBuffer = '';
 
@@ -295,6 +470,13 @@ export function startSwimConsumer() {
                         // which made the log useless for diagnosing a stall.
                         // Counted here, summarised by the heartbeat below.
                         stats.updates++;
+                        swimState.lastMessageAt = Date.now();
+                        if (swimState.phase !== 'connected') {
+                            swimState.phase = 'connected';
+                            swimState.connectedAt ??= Date.now();
+                            swimState.blockedBy = null;
+                            failures = 0;
+                        }
                         stats.lastCallsign = cs;
                         stats.lastSector = sector;
                     }
@@ -313,7 +495,6 @@ export function startSwimConsumer() {
     //   401 Unauthorized   - credentials/subscription rejected
     //   503 Queue Shutdown - credentials fine, FAA disabled the queue
     //   NameNotFound       - credentials fine, queue is not on THIS broker
-    let fatal = null;
 
     const PORTAL = '[SWIM] Portal: https://portal.swim.faa.gov -> Subscriptions -> <yours> -> DETAILS\n';
     const CONFIG =
@@ -364,33 +545,56 @@ export function startSwimConsumer() {
 
         if (errStr.includes('Connected to host')) {
             console.log('Connected to FAA SWIM TIBCO Broker successfully!');
+            swimState.phase = 'connected';
+            swimState.connectedAt = Date.now();
+            swimState.blockedBy = null;
+            swimState.lastError = null;
+            failures = 0;             // a good connect resets the backoff ladder
+            explained.clear();
             return;
         }
 
         for (const f of FATAL) {
             if (f.match.test(errStr)) {
-                if (!fatal) {
-                    fatal = f.name;
-                    console.error(f.message + '[SWIM] Not retrying - fix this, then restart.\n');
-                    child.kill();
+                if (swimState.blockedBy !== f.name) {
+                    swimState.blockedBy = f.name;
+                    swimState.lastError = { name: f.name, at: Date.now(), detail: errStr.trim().slice(0, 300) };
+                    // The full diagnosis once per cause; after that a one-liner,
+                    // so months of retries do not bury the log.
+                    if (explained.has(f.name)) {
+                        console.error(`[SWIM] still ${f.name} - see the diagnosis above.`);
+                    } else {
+                        explained.add(f.name);
+                        console.error(f.message +
+                            '[SWIM] Retrying slowly until this is fixed; the container stays unhealthy\n' +
+                            '[SWIM] until the feed returns, and recovers on its own once it does.\n');
+                    }
+                    try { child.kill(); } catch { /* already gone */ }
                 }
                 return;
             }
         }
 
+        // Echo the failure, but not the stack trace under it: the frames are
+        // always the same Solace JNDI path and they are what turned a single
+        // failed connect into twenty lines of log, every retry, for months.
+        let echoed = 0;
         for (const line of errStr.split(/\r?\n/)) {
-            if (/SEVERE|ERROR|Exception|not resolvable|refused/i.test(line)) {
-                console.error(`[SWIM] ${line.trim()}`);
-            }
+            if (/^\s*(at\s|\.\.\.\s*\d+\s+more)/.test(line)) continue;
+            if (!/SEVERE|ERROR|Exception|not resolvable|refused/i.test(line)) continue;
+            if (++echoed > 4) { console.error('[SWIM] (further lines suppressed)'); break; }
+            console.error(`[SWIM] ${line.trim()}`);
         }
     });
 
     child.on('close', (code) => {
-        if (fatal) {
-            console.error(`[SWIM] Consumer stopped: ${fatal} (see above). Not reconnecting.`);
-            return;
-        }
-        console.log(`SWIM Proxy disconnected with code ${code}. Reconnecting...`);
-        setTimeout(startSwimConsumer, 5000);
+        if (swimChild === child) swimChild = null;
+        swimState.lastExitAt = Date.now();
+        swimState.lastExitCode = code;
+        if (swimState.phase === 'connected') swimState.connectedAt = null;
+        failures++;
+        scheduleRestart(swimState.blockedBy
+            ? `consumer stopped (${swimState.blockedBy})`
+            : `consumer exited with code ${code}`);
     });
 }

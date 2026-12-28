@@ -17,13 +17,21 @@
 // not as the controlling frequency.
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { getPolygon, getCentroid, containsPoint } from './sectorGeometry.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 let TABLE = null;
 function load() {
     if (TABLE) return TABLE;
-    const p = path.join('data', 'artccFrequencies.json');
+    // Resolved against this module, not the process's working directory. The
+    // NASR table ships with the code and never moves to the data volume, so a
+    // cwd-relative path silently yielded an empty table (and so no candidate
+    // frequencies at all) for anything launched from outside backend/.
+    const p = path.join(__dirname, 'artccFrequencies.json');
     TABLE = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : [];
+    if (!TABLE.length) console.warn(`[Frequencies] No NASR table at ${p} - candidates unavailable`);
     return TABLE;
 }
 

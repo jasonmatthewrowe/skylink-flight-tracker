@@ -44,3 +44,7 @@ backend/progress.log
 
 # Live validation output
 validation-report.json
+
+# The Solace jar used to write diagnostics here before its logging was
+# redirected to stderr; harmless leftovers from an older run.
+backend/log/

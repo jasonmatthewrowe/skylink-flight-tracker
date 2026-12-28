@@ -6,58 +6,89 @@
 # Two runtimes are required and neither is optional:
 #   * Node >= 22.14 for the built-in `node:sqlite` module (DatabaseSync).
 #   * A JRE for lib/jumpstart-jar-with-dependencies.jar, the Solace/JMS client
-#     that talks to the FAA broker. The jar's bytecode targets Java 5, so any
-#     modern JRE runs it; Debian's headless JDK 17 is the smallest convenient
-#     one. The Windows dev tree bundles its own JRE under backend/jre11/, which
-#     .dockerignore excludes — the image uses the system java instead.
+#     that talks to the FAA broker. The jar is verified to run on Java 21.
+#
+# The image installs nothing with apt. The JRE is copied from the official
+# Temurin image and the three things apt used to provide are gone:
+#   curl   -> the healthcheck is a Node one-liner against the API it guards.
+#   gosu   -> setpriv, already in the Debian base, drops to PUID/PGID.
+#   JRE    -> COPY --from, so there is no package name to get wrong and no
+#             dependence on a Debian mirror being reachable at build time.
+# That makes the build reproducible and lets it run on a restricted network.
 
-# ---------------------------------------------------------------- client
-FROM node:22-bookworm-slim AS client
+ARG NODE_IMAGE=node:22-bookworm-slim
+ARG JRE_IMAGE=eclipse-temurin:21-jre-jammy
+
+# ------------------------------------------------------------------ jre
+# Jammy (glibc 2.35) rather than the noble default: an older glibc build runs
+# on bookworm's 2.36, not the other way round. Both were tested; this is the
+# one with headroom.
+FROM ${JRE_IMAGE} AS jre
+
+# --------------------------------------------------------------- client
+FROM ${NODE_IMAGE} AS client
 WORKDIR /build
 
 COPY client/package*.json ./
-# `npm ci` needs a lockfile; fall back for a tree that has none.
-RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+# `--mount=type=secret,id=ca_bundle` is for networks that terminate TLS with
+# their own CA (corporate proxies). Pass it with
+#   docker build --secret id=ca_bundle,src=/path/to/ca.crt .
+# and npm trusts that CA for this layer only — the cert is never written into
+# the image. Without the secret the mount is a no-op and this is a plain
+# `npm ci`, so ordinary builds need nothing.
+RUN --mount=type=secret,id=ca_bundle,target=/tmp/ca_bundle.crt \
+    sh -eu -c 'if [ -s /tmp/ca_bundle.crt ]; then export NODE_EXTRA_CA_CERTS=/tmp/ca_bundle.crt; fi; \
+               if [ -f package-lock.json ]; then npm ci; else npm install; fi'
 
 COPY client/ ./
 RUN npm run build
 
 
 # --------------------------------------------------------------- runtime
-FROM node:22-bookworm-slim AS runtime
+FROM ${NODE_IMAGE} AS runtime
 
-# default-jre-headless pulls JDK 17 on bookworm. curl is for HEALTHCHECK;
-# gosu drops privileges to the PUID/PGID Unraid passes in.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        default-jre-headless \
-        curl \
-        gosu \
-    && rm -rf /var/lib/apt/lists/* \
-    && java -version
+ENV JAVA_HOME=/opt/java/openjdk
+ENV PATH="${JAVA_HOME}/bin:${PATH}"
+COPY --from=jre ${JAVA_HOME} ${JAVA_HOME}
 
 WORKDIR /app
 
 COPY backend/package*.json ./
-RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi \
+RUN --mount=type=secret,id=ca_bundle,target=/tmp/ca_bundle.crt \
+    sh -eu -c 'if [ -s /tmp/ca_bundle.crt ]; then export NODE_EXTRA_CA_CERTS=/tmp/ca_bundle.crt; fi; \
+               if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi' \
     && npm cache clean --force
 
 COPY backend/ ./
 COPY --from=client /build/dist ./public
+COPY docker/healthcheck.js /app/healthcheck.js
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
 
 # The baked artifacts are the seed for an empty volume. The entrypoint copies
 # them into /data on first run, after which /data is authoritative and the
-# scheduled rebuild keeps it current.
+# scheduled rebuild keeps it current. Only the generated artifacts are seeded:
+# the modules that live in backend/data/ are code and stay in the image.
 RUN mkdir -p /seed /data \
-    && cp -a data/. /seed/ 2>/dev/null || true \
-    && rm -f /seed/observatory.db /seed/observatory.db-wal /seed/observatory.db-shm
+    && for f in sectors.geojson handoffs.json; do \
+           [ -f "data/$f" ] && cp -a "data/$f" /seed/ || true; \
+       done \
+    && java -version \
+    && node -e "require('node:sqlite')" \
+    && setpriv --reuid 99 --regid 100 --clear-groups true
 
-COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+# Links the published package to its repository on GHCR, so the Packages page
+# shows the source and the README instead of a bare image.
+LABEL org.opencontainers.image.title="SkyLink" \
+      org.opencontainers.image.description="Live US flight tracker over the FAA SWIM SFDPS feed, with a self-building ARTCC sector map and handoff predictions." \
+      org.opencontainers.image.source="https://github.com/jasonmatthewrowe/skylink-flight-tracker" \
+      org.opencontainers.image.licenses="ISC"
 
 ENV NODE_ENV=production \
     PORT=3001 \
     HOST=0.0.0.0 \
     SKYLINK_DATA_DIR=/data \
+    OBSERVATORY_RAW_RETENTION_HOURS=24 \
     PUID=99 \
     PGID=100 \
     TZ=Etc/UTC
@@ -66,9 +97,11 @@ VOLUME ["/data"]
 EXPOSE 3001
 
 # The feed, not the port, is what "healthy" means: the API answers fine while
-# SWIM is dead. /api/health returns 503 once observations go stale.
-HEALTHCHECK --interval=60s --timeout=10s --start-period=120s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:${PORT}/api/health > /dev/null || exit 1
+# SWIM is dead. /api/health returns 503 once a configured feed goes stale, and
+# 200 when no feed is configured at all — an unconfigured container is idle,
+# not broken, and should not sit permanently unhealthy.
+HEALTHCHECK --interval=60s --timeout=10s --start-period=180s --retries=3 \
+    CMD ["node", "/app/healthcheck.js"]
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["node", "server.js"]

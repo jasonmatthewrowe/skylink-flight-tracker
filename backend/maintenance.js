@@ -24,6 +24,7 @@
  */
 
 import { spawn } from 'child_process';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { pruneObservations, compactDatabase, observatoryStats, flushBuffers } from './observatory.js';
@@ -34,12 +35,24 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const num = (v, d) => (v == null || v === '' || !isFinite(Number(v)) ? d : Number(v));
 
+const DATA_DIR      = process.env.SKYLINK_DATA_DIR || path.join(__dirname, 'data');
+const SECTORS_PATH  = process.env.SECTORS_GEOJSON || path.join(DATA_DIR, 'sectors.geojson');
+const HANDOFFS_PATH = process.env.HANDOFFS_JSON   || path.join(DATA_DIR, 'handoffs.json');
+
 const PRUNE_INTERVAL_MIN   = num(process.env.PRUNE_INTERVAL_MINUTES, 60);
 const REBUILD_INTERVAL_HRS = num(process.env.REBUILD_INTERVAL_HOURS, 24);
 /** Skip a rebuild unless this many new samples have landed since the last one. */
 const REBUILD_MIN_NEW      = num(process.env.REBUILD_MIN_NEW_SAMPLES, 50_000);
 /** Vacuum only when a prune deleted at least this many rows. */
 const VACUUM_AFTER_DELETES = num(process.env.VACUUM_AFTER_DELETES, 2_000_000);
+/**
+ * Reject a rebuilt sector map that has collapsed to less than this share of the
+ * polygons currently being served. A rebuild can "succeed" and still produce a
+ * near-empty map — if a prune has just emptied the aggregate, or the database
+ * was replaced — and the committed artifacts are better than a map with nothing
+ * in it. 0 accepts any rebuild that completes.
+ */
+const MIN_POLYGON_RATIO = num(process.env.REBUILD_MIN_POLYGON_RATIO, 0.5);
 
 const timers = [];
 let rebuilding = false;
@@ -51,10 +64,11 @@ const state = {
     rebuilds: 0, prunes: 0, vacuums: 0
 };
 
-function runScript(script, args = []) {
+function runScript(script, args = [], env = {}) {
     return new Promise((resolve) => {
         const child = spawn(process.execPath, [path.join(__dirname, script), ...args], {
             cwd: __dirname,
+            env: { ...process.env, ...env },
             stdio: ['ignore', 'pipe', 'pipe']
         });
         let out = '', err = '';
@@ -79,12 +93,36 @@ export async function rebuildArtifacts({ force = false } = {}) {
     rebuilding = true;
     const t0 = Date.now();
     console.log('[Maintenance] rebuilding sector map and handoff graph...');
+
+    // Staged, then swapped. The two artifacts are a matched pair and each is
+    // served live, so writing over them in place is not safe: a graph build that
+    // fails after the map has been written leaves a map that has already
+    // replaced the served one (a failing rebuild was observed to reduce 1,741
+    // polygons to 1 and still report failure), and a crash mid-write leaves a
+    // truncated file that will not parse on the next boot. Build beside them,
+    // check the result, then rename both — rename is atomic within a directory.
+    const stagedMap = `${SECTORS_PATH}.new`;
+    const stagedGraph = `${HANDOFFS_PATH}.new`;
+    const discard = () => {
+        for (const f of [stagedMap, stagedGraph]) {
+            try { fs.rmSync(f, { force: true }); } catch { /* nothing to remove */ }
+        }
+    };
+
     try {
-        const map = await runScript('buildSectorMap.js');
+        discard();
+
+        const map = await runScript('buildSectorMap.js', ['--out', stagedMap]);
         if (!map.ok) throw new Error(`buildSectorMap failed: ${(map.err || map.out).trim().slice(-300)}`);
 
-        const graph = await runScript('buildHandoffGraph.js');
+        const graph = await runScript('buildHandoffGraph.js', ['--out', stagedGraph]);
         if (!graph.ok) throw new Error(`buildHandoffGraph failed: ${(graph.err || graph.out).trim().slice(-300)}`);
+
+        const check = inspectStaged(stagedMap, stagedGraph);
+        if (!check.ok) throw new Error(`rebuilt artifacts rejected: ${check.why}`);
+
+        fs.renameSync(stagedMap, SECTORS_PATH);
+        fs.renameSync(stagedGraph, HANDOFFS_PATH);
 
         // Swap the new artifacts in without a restart.
         const geomOk = sectorGeometry.reload();
@@ -100,14 +138,50 @@ export async function rebuildArtifacts({ force = false } = {}) {
                     `(polygons ${geomOk ? 'ok' : 'FAILED'}, graph ${graphOk ? 'ok' : 'FAILED'})`);
         return { ok: state.lastRebuildOk, ms: state.lastRebuildMs };
     } catch (e) {
+        discard();
         state.lastRebuild = Date.now();
         state.lastRebuildOk = false;
         state.lastRebuildError = e.message;
-        console.error(`[Maintenance] rebuild failed: ${e.message}`);
+        // The previously served artifacts are untouched, which is the point of
+        // staging: a failed rebuild costs freshness, never the working map.
+        console.error(`[Maintenance] rebuild failed, keeping the current artifacts: ${e.message}`);
         return { ok: false, error: e.message };
     } finally {
         rebuilding = false;
     }
+}
+
+/**
+ * Gate the staged artifacts before they replace the live ones. Both have to
+ * parse, both have to be non-empty, and the map may not have collapsed relative
+ * to what is already being served.
+ */
+function inspectStaged(mapPath, graphPath) {
+    let features, nodes;
+    try {
+        features = JSON.parse(fs.readFileSync(mapPath, 'utf8'))?.features?.length ?? 0;
+    } catch (e) {
+        return { ok: false, why: `sector map unreadable (${e.message})` };
+    }
+    try {
+        nodes = Object.keys(JSON.parse(fs.readFileSync(graphPath, 'utf8'))?.nodes ?? {}).length;
+    } catch (e) {
+        return { ok: false, why: `handoff graph unreadable (${e.message})` };
+    }
+
+    if (!features) return { ok: false, why: 'sector map has no polygons' };
+    if (!nodes)    return { ok: false, why: 'handoff graph has no sectors' };
+
+    if (MIN_POLYGON_RATIO > 0) {
+        const live = sectorGeometry.available() ? (sectorGeometry.summary()?.polygons ?? 0) : 0;
+        const floor = Math.floor(live * MIN_POLYGON_RATIO);
+        if (live > 0 && features < floor) {
+            return { ok: false, why: `sector map collapsed from ${live} polygons to ${features} ` +
+                                     `(below the ${MIN_POLYGON_RATIO} floor of ${floor}); ` +
+                                     `set REBUILD_MIN_POLYGON_RATIO=0 to accept it anyway` };
+        }
+    }
+    return { ok: true, features, nodes };
 }
 
 /** Prune raw observations, and vacuum if that freed a lot of space. */
@@ -170,7 +244,8 @@ export function maintenanceState() {
             pruneIntervalMinutes: PRUNE_INTERVAL_MIN,
             rebuildIntervalHours: REBUILD_INTERVAL_HRS,
             rebuildMinNewSamples: REBUILD_MIN_NEW,
-            vacuumAfterDeletes: VACUUM_AFTER_DELETES
+            vacuumAfterDeletes: VACUUM_AFTER_DELETES,
+            minPolygonRatio: MIN_POLYGON_RATIO
         }
     };
 }

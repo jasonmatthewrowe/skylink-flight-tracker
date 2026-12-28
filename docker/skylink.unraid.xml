@@ -14,14 +14,14 @@
 -->
 <Container version="2">
   <Name>SkyLink</Name>
-  <Repository>skylink:latest</Repository>
-  <Registry/>
+  <Repository>ghcr.io/jasonmatthewrowe/skylink:latest</Repository>
+  <Registry>https://github.com/jasonmatthewrowe/skylink-flight-tracker/pkgs/container/skylink</Registry>
   <Network>bridge</Network>
   <MyIP/>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Support/>
-  <Project/>
+  <Support>https://github.com/jasonmatthewrowe/skylink-flight-tracker/issues</Support>
+  <Project>https://github.com/jasonmatthewrowe/skylink-flight-tracker</Project>
   <Overview>
     Real-time US flight tracker that ties live air traffic to the controlling
     ARTCC, sub-sector, frequency and LiveATC feed, using the FAA SWIM SFDPS
@@ -32,12 +32,21 @@
     credentials. Storage is bounded: converging aggregates are the lasting
     record and raw observations roll off on a retention window, so the database
     settles at well under a gigabyte rather than growing ~7 GB/day.
+
+    The container reports unhealthy whenever a configured feed stops
+    delivering, and healthy when no credentials are set at all, since serving
+    the collected map is then all it was asked to do. It reconnects with
+    backoff and restarts a wedged consumer on its own, so an outage at the FAA
+    end does not need a manual restart here.
   </Overview>
   <Category>Other: Tools:Utilities Status:Stable</Category>
   <WebUI>http://[IP]:[PORT:3001]/</WebUI>
-  <TemplateURL/>
+  <TemplateURL>https://raw.githubusercontent.com/jasonmatthewrowe/skylink-flight-tracker/master/docker/skylink.unraid.xml</TemplateURL>
   <Icon/>
-  <ExtraParams>--health-cmd="curl -fsS http://127.0.0.1:3001/api/health > /dev/null || exit 1" --health-interval=60s --health-start-period=120s</ExtraParams>
+  <!-- No health flags here: the image declares its own HEALTHCHECK, and it no
+       longer ships curl (nothing is installed with apt), so a curl-based
+       override would mark a working container unhealthy. -->
+  <ExtraParams/>
   <PostArgs/>
   <CPUset/>
   <DateInstalled/>
@@ -84,6 +93,14 @@
   <Config Name="Prune Interval Minutes" Target="PRUNE_INTERVAL_MINUTES" Default="60" Mode=""
           Description="How often to drop raw observations older than the retention window. 0 disables."
           Type="Variable" Display="advanced" Required="false" Mask="false">60</Config>
+
+  <Config Name="Feed Stall Minutes" Target="SWIM_STALL_MINUTES" Default="15" Mode=""
+          Description="Restart the SWIM consumer if it is connected but has delivered nothing for this many minutes. SFDPS carries traffic around the clock, so silence means a wedged socket rather than a quiet period. 0 disables the watchdog."
+          Type="Variable" Display="advanced" Required="false" Mask="false">15</Config>
+
+  <Config Name="Blocked Retry Max Minutes" Target="SWIM_BLOCKED_RETRY_MAX_MINUTES" Default="30" Mode=""
+          Description="Longest gap between reconnect attempts once the broker has named a cause (rejected credentials, a disabled queue, or a queue that lives on a different broker). Those are fixed in the FAA portal, and the container keeps retrying on this interval so it recovers by itself once they are, instead of needing a restart."
+          Type="Variable" Display="advanced" Required="false" Mask="false">30</Config>
 
   <Config Name="PUID" Target="PUID" Default="99" Mode=""
           Description="User ID for files on the array. Unraid's default is 99 (nobody)."

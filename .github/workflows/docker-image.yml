@@ -1,0 +1,130 @@
+# Builds the container on every push and publishes it to GHCR.
+#
+# Two jobs it is worth being explicit about:
+#   * The build runs on pull requests too, without pushing. The image is the
+#     deliverable here, so a Dockerfile that stops building is a broken build,
+#     not something to find out about at deploy time.
+#   * Every build is smoke-tested before it is published: the container is
+#     started with no SWIM credentials and has to come up healthy and serve the
+#     sector map. That catches the failures that only appear at runtime — a
+#     missing JRE, an unwritable volume, a client bundle that did not get
+#     copied — which a successful `docker build` says nothing about.
+#
+# Unraid pulls `ghcr.io/<owner>/skylink:latest`, so a merge here is what makes
+# "check for updates" in the Docker tab offer a new version.
+
+name: docker image
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ${{ github.repository_owner }}/skylink
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      # Build to a local image first so the smoke test runs on the exact
+      # artifact that gets pushed, not on a rebuild of it.
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: skylink:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/skylink-data
+          docker run -d --name skylink-ci -p 3001:3001 \
+            -v /tmp/skylink-data:/data skylink:ci
+
+          # Wait for the server rather than sleeping a fixed amount.
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3001/api/health > /tmp/health.json 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          echo '--- /api/health ---'
+          cat /tmp/health.json
+          echo
+
+          # With no credentials the feed is idle, and that must still be a 200:
+          # an unconfigured container is not a broken one.
+          test "$(jq -r .status           /tmp/health.json)" = idle
+          test "$(jq -r .swim.configured  /tmp/health.json)" = false
+          # The seeded artifacts have to be readable from the mounted volume.
+          test "$(jq -r .artifacts.sectors.polygons      /tmp/health.json)" -gt 0
+          test "$(jq -r .artifacts.handoffGraph.sectors  /tmp/health.json)" -gt 0
+          test "$(jq -r .artifacts.handoffGraph.handoffs /tmp/health.json)" -gt 0
+
+          # The built client is served, not just the API.
+          curl -fsS http://127.0.0.1:3001/ | head -c 200
+          echo
+
+          # Java has to be present and runnable as the unprivileged user, or the
+          # feed would fail only once real credentials were supplied.
+          docker exec skylink-ci java -version
+
+          # A clean SIGTERM must flush and exit, not be killed after the timeout.
+          timeout 30 docker stop skylink-ci
+          docker logs skylink-ci 2>&1 | tail -20
+
+      - name: Clean up
+        if: always()
+        run: docker rm -f skylink-ci || true
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

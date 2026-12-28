@@ -1,17 +1,26 @@
 # SkyLink — docker compose for a server or NAS.
 #
-#   cp .env.example .env     # fill in the SWIM credentials
-#   docker compose up -d --build
+#   cp .env.example .env            # fill in the SWIM credentials
+#   docker compose up -d            # pull the published image
+#   docker compose up -d --build    # or build it from this tree
 #   curl localhost:3001/api/health
+#
+# To update a running install:
+#   docker compose pull && docker compose up -d
+# The collected database and the rebuilt sector map live on the ./data volume,
+# so they survive an image update untouched.
 #
 # Credentials come from .env and are never baked into the image.
 
 services:
   skylink:
+    image: ${SKYLINK_IMAGE:-ghcr.io/jasonmatthewrowe/skylink:latest}
+    # Only used by `--build`; `up` on its own pulls the image above.
     build:
       context: .
       dockerfile: Dockerfile
-    image: skylink:latest
+      # For a network that terminates TLS with its own CA, so npm can install:
+      #   secrets: [ca_bundle]   (and uncomment the top-level `secrets:` block)
     container_name: skylink
     restart: unless-stopped
 
@@ -48,6 +57,21 @@ services:
       PRUNE_INTERVAL_MINUTES: "${PRUNE_INTERVAL_MINUTES:-60}"
       REBUILD_INTERVAL_HOURS: "${REBUILD_INTERVAL_HOURS:-24}"
 
+      # --- feed supervision ---
+      # Reconnect backoff, in seconds, for ordinary drops. Doubles with jitter
+      # from min to max.
+      SWIM_RETRY_MIN_SECONDS: "${SWIM_RETRY_MIN_SECONDS:-5}"
+      SWIM_RETRY_MAX_SECONDS: "${SWIM_RETRY_MAX_SECONDS:-300}"
+      # Backoff ceiling, in minutes, once the broker has named a cause (bad
+      # credentials, a disabled queue, a queue on another broker). Those are
+      # fixed in the FAA portal, so the container keeps retrying slowly and
+      # recovers on its own rather than needing a restart.
+      SWIM_BLOCKED_RETRY_MAX_MINUTES: "${SWIM_BLOCKED_RETRY_MAX_MINUTES:-30}"
+      # Restart a consumer that is connected but has delivered nothing for this
+      # long. SFDPS runs around the clock, so silence means a wedged socket.
+      # 0 disables the watchdog.
+      SWIM_STALL_MINUTES: "${SWIM_STALL_MINUTES:-15}"
+
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3001/api/health > /dev/null || exit 1"]
       interval: 60s
@@ -63,3 +87,9 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+# Uncomment with the `secrets:` line under `build:` above when building behind a
+# TLS-intercepting proxy. Build-only: the CA never lands in the image.
+# secrets:
+#   ca_bundle:
+#     file: ./ca-bundle.crt
