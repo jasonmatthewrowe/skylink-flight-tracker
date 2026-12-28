@@ -2,7 +2,8 @@
 # SkyLink container entrypoint.
 #
 #   1. Seed /data on first run from the artifacts baked into the image, so a
-#      fresh container serves a working map before it has collected anything.
+#      fresh container serves a working map and real frequencies before it has
+#      collected or downloaded anything.
 #   2. Fix ownership and drop to PUID/PGID (Unraid passes 99:100 by default),
 #      so files on the array are not owned by root.
 #   3. exec the server, making it PID 1 so it receives SIGTERM from
@@ -13,7 +14,10 @@ DATA_DIR="${SKYLINK_DATA_DIR:-/data}"
 mkdir -p "$DATA_DIR"
 
 # Seed any artifact missing from the volume. Never overwrite: the volume's copy
-# is the live one, kept current by the scheduled rebuild.
+# is the live one, kept current by the scheduled rebuild (sectors.geojson,
+# handoffs.json) and the 28-day NASR refresh (artccFrequencies.json,
+# terminalFrequencies.json). Both write here rather than to /app/data, which is
+# root-owned while the server runs as PUID/PGID.
 if [ -d /seed ]; then
     for f in /seed/*; do
         [ -e "$f" ] || continue

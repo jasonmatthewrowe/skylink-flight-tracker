@@ -17,6 +17,13 @@
  *   VACUUM   Reclaim free pages after a large prune. Blocking, so it runs
  *            rarely and only right after a prune that deleted a lot.
  *
+ *   NASR     Rebuild the two FAA frequency tables from the current 28-day
+ *            subscriber cycle, then hot-reload them. These are the one set of
+ *            artifacts that goes stale on someone else's clock rather than
+ *            ours: the committed snapshots are correct the day they are built
+ *            and wrong four weeks later, and nothing about the collector
+ *            notices. A refresh costs one ~1 MB download per table.
+ *
  * The rebuild runs in a child process. It is CPU-heavy (a few seconds to tens
  * of seconds of hull fitting) and parses the whole aggregate, so running it
  * in-process would stall SWIM ingest and risk taking the collector down with
@@ -30,6 +37,8 @@ import { fileURLToPath } from 'url';
 import { pruneObservations, compactDatabase, observatoryStats, flushBuffers } from './observatory.js';
 import * as sectorGeometry from './data/sectorGeometry.js';
 import { reloadGraph } from './data/handoffGraph.js';
+import { reloadFrequencyTables, frequencyTables } from './data/sectorFrequency.js';
+import { currentNasrCycle } from './nasrCycle.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -38,6 +47,20 @@ const num = (v, d) => (v == null || v === '' || !isFinite(Number(v)) ? d : Numbe
 const DATA_DIR      = process.env.SKYLINK_DATA_DIR || path.join(__dirname, 'data');
 const SECTORS_PATH  = process.env.SECTORS_GEOJSON || path.join(DATA_DIR, 'sectors.geojson');
 const HANDOFFS_PATH = process.env.HANDOFFS_JSON   || path.join(DATA_DIR, 'handoffs.json');
+
+/**
+ * The two NASR frequency tables, and the builder that produces each.
+ *
+ * Written to the data volume, not next to the code: /app/data is root-owned in
+ * the image while the process runs as PUID/PGID, so a refresh written there
+ * would fail for want of permission and the schedule would appear to work while
+ * refreshing nothing. sectorFrequency.js reads the volume's copy in preference
+ * to the baked one for the same reason.
+ */
+const FREQUENCY_TABLES = [
+    { key: 'artcc',    file: 'artccFrequencies.json',    script: 'buildFaaFrequencies.js' },
+    { key: 'terminal', file: 'terminalFrequencies.json', script: 'buildTerminalFrequencies.js' }
+];
 
 const PRUNE_INTERVAL_MIN   = num(process.env.PRUNE_INTERVAL_MINUTES, 60);
 const REBUILD_INTERVAL_HRS = num(process.env.REBUILD_INTERVAL_HOURS, 24);
@@ -53,16 +76,80 @@ const VACUUM_AFTER_DELETES = num(process.env.VACUUM_AFTER_DELETES, 2_000_000);
  * in it. 0 accepts any rebuild that completes.
  */
 const MIN_POLYGON_RATIO = num(process.env.REBUILD_MIN_POLYGON_RATIO, 0.5);
+/**
+ * How often to rebuild the NASR frequency tables. Defaults to one 28-day cycle,
+ * because that is exactly how often the source data changes - a shorter period
+ * just re-downloads the same cycle. 0 disables the refresh, leaving whatever is
+ * on the volume (which a fresh container seeds from the committed snapshots).
+ */
+const NASR_REFRESH_HRS = num(process.env.NASR_REFRESH_INTERVAL_HOURS, 28 * 24);
+/**
+ * Reject a rebuilt frequency table that has fallen below this share of the rows
+ * currently being served. A truncated download, a cycle directory the FAA has
+ * not published yet, or a changed column layout can all yield a table that
+ * parses and is near-empty, and an out-of-date table beats an empty one: an
+ * empty one means no candidate frequencies at all. 0 accepts any table that
+ * parses and is non-empty.
+ */
+const MIN_FREQ_ROW_RATIO = num(process.env.NASR_MIN_ROW_RATIO, 0.5);
+/**
+ * A 28-day timer never fires in a container that is restarted weekly, so the
+ * tables are also checked at boot against the current cycle and refreshed once,
+ * after this delay, if they predate it. The delay keeps the download off the
+ * startup path, where SWIM is connecting and the first aggregates are landing.
+ */
+const NASR_BOOT_CHECK_DELAY_MS = 5 * 60_000;
 
+/** Cancellers for every scheduled job, called by stopMaintenance(). */
 const timers = [];
 let rebuilding = false;
+let refreshingFrequencies = false;
 let lastRebuildSamples = 0;
 const state = {
     startedAt: null,
     lastPrune: null, lastPruneDeleted: null,
     lastRebuild: null, lastRebuildOk: null, lastRebuildMs: null, lastRebuildError: null,
-    rebuilds: 0, prunes: 0, vacuums: 0
+    lastFrequencyRefresh: null, lastFrequencyRefreshOk: null, lastFrequencyRefreshMs: null,
+    lastFrequencyRefreshError: null, lastFrequencyRefreshCycle: null,
+    frequencyTablesRefreshed: 0, frequencyTablesRejected: 0,
+    rebuilds: 0, prunes: 0, vacuums: 0, frequencyRefreshes: 0
 };
+
+/** Node clamps any timer delay above this to 1 ms rather than rejecting it. */
+const MAX_TIMER_MS = 2_147_483_647;   // 2^31-1, about 24.9 days
+
+/**
+ * setInterval for periods a timer cannot express.
+ *
+ * The NASR refresh defaults to 28 days, which is 2,419,200,000 ms - past the
+ * 32-bit limit, where Node prints a TimeoutOverflowWarning and silently clamps
+ * the delay to 1 ms. Scheduled naively, a monthly job therefore runs
+ * continuously (observed: 59 refreshes in 12 seconds, each one a pair of
+ * downloads from the FAA). Count the period down in chunks instead, with the
+ * deadline rather than the chunk as the source of truth so repeated re-arming
+ * cannot drift.
+ *
+ * @param {number}   ms            period in milliseconds
+ * @param {Function} fn            what to run each period
+ * @param {number}   [firstAfterMs] delay before the first run; defaults to ms
+ * @returns {Function} a canceller
+ */
+function scheduleEvery(ms, fn, firstAfterMs = ms) {
+    let due = Date.now() + firstAfterMs;
+    let handle = null;
+    const arm = () => {
+        handle = setTimeout(() => {
+            // A chunk elapsed, not the whole period: wait out the remainder.
+            if (due - Date.now() > 0) return arm();
+            due = Date.now() + ms;
+            arm();
+            fn();
+        }, Math.min(Math.max(due - Date.now(), 1), MAX_TIMER_MS));
+        handle.unref?.();
+    };
+    arm();
+    return () => { if (handle) clearTimeout(handle); handle = null; };
+}
 
 function runScript(script, args = [], env = {}) {
     return new Promise((resolve) => {
@@ -184,6 +271,154 @@ function inspectStaged(mapPath, graphPath) {
     return { ok: true, features, nodes };
 }
 
+/**
+ * Rebuild the NASR frequency tables for the current 28-day cycle and hot-reload
+ * them.
+ *
+ * Staged and gated per table, the same way rebuildArtifacts() handles the map
+ * and graph, so a failed or truncated download costs freshness and never the
+ * working table. Unlike the map and graph the two tables are *not* a matched
+ * pair - one is ARTCC transmitters from AFF, the other approach/departure
+ * frequencies from TWR, and nothing joins them - so each is swapped on its own.
+ * A cycle directory that carries TWR but not yet AFF therefore refreshes what it
+ * can rather than nothing.
+ *
+ * @param {object}  [opts]
+ * @param {boolean} [opts.force]  refresh even if the tables are current for the
+ *                                cycle; the scheduled run passes this, the boot
+ *                                check does not.
+ * @param {string}  [opts.cycle]  pin a cycle instead of deriving today's.
+ */
+export async function refreshFrequencyTables({ force = false, cycle } = {}) {
+    if (refreshingFrequencies) return { ok: false, skipped: 'already running' };
+
+    const CYCLE = cycle || currentNasrCycle();
+
+    const live = frequencyTables();
+
+    // Nothing to do when every table on the volume was already built for this
+    // cycle *and* is actually serving rows - a table that is current by mtime
+    // but parses to nothing is damaged, and refreshing is how it gets repaired.
+    // Only the boot check relies on this; the scheduled run forces, since its
+    // timer is the schedule and a skip there would silently halve the cadence.
+    const empty = FREQUENCY_TABLES.filter(t => !(live[t.key]?.rows > 0));
+    if (!force && !staleTables(CYCLE).length && !empty.length) {
+        return { ok: true, skipped: `tables already current for cycle ${CYCLE}` };
+    }
+
+    refreshingFrequencies = true;
+    const t0 = Date.now();
+    console.log(`[Maintenance] refreshing NASR frequency tables for cycle ${CYCLE}...`);
+
+    const results = {};
+    let refreshed = 0, failed = 0;
+
+    try {
+        for (const { key, file, script } of FREQUENCY_TABLES) {
+            const target = path.join(DATA_DIR, file);
+            const staged = `${target}.new`;
+            try { fs.rmSync(staged, { force: true }); } catch { /* nothing to remove */ }
+
+            try {
+                const build = await runScript(script, ['--cycle', CYCLE, '--out', staged]);
+                if (!build.ok) {
+                    throw new Error(`${script} failed: ${(build.err || build.out).trim().slice(-300)}`);
+                }
+
+                const check = inspectStagedTable(staged, live[key]?.rows ?? 0);
+                if (!check.ok) {
+                    state.frequencyTablesRejected++;
+                    throw new Error(`rebuilt ${file} rejected: ${check.why}`);
+                }
+
+                fs.renameSync(staged, target);
+                results[key] = { ok: true, rows: check.rows, was: live[key]?.rows ?? 0 };
+                refreshed++;
+                console.log(`[Maintenance] ${file}: ${check.rows.toLocaleString()} rows ` +
+                            `(was ${(live[key]?.rows ?? 0).toLocaleString()})`);
+            } catch (e) {
+                try { fs.rmSync(staged, { force: true }); } catch { /* nothing to remove */ }
+                results[key] = { ok: false, error: e.message };
+                failed++;
+                // The served table is untouched, which is the point of staging.
+                console.error(`[Maintenance] keeping the current ${file}: ${e.message}`);
+            }
+        }
+
+        // One reload for however many tables changed: re-reading both is a
+        // sub-millisecond parse of ~700 kB, and it keeps the served counts and
+        // the reported ones in step.
+        if (refreshed > 0) {
+            const now = reloadFrequencyTables();
+            console.log(`[Maintenance] frequency tables reloaded ` +
+                        `(ARTCC ${now.artcc.rows.toLocaleString()}, ` +
+                        `terminal ${now.terminal.rows.toLocaleString()})`);
+        }
+
+        state.lastFrequencyRefresh = Date.now();
+        state.lastFrequencyRefreshMs = Date.now() - t0;
+        state.lastFrequencyRefreshOk = failed === 0;
+        state.lastFrequencyRefreshCycle = CYCLE;
+        state.lastFrequencyRefreshError = failed === 0
+            ? null
+            : FREQUENCY_TABLES.filter(t => !results[t.key]?.ok)
+                .map(t => `${t.file}: ${results[t.key]?.error}`).join('; ');
+        state.frequencyTablesRefreshed += refreshed;
+        state.frequencyRefreshes++;
+        return { ok: failed === 0, cycle: CYCLE, refreshed, failed, tables: results };
+    } finally {
+        refreshingFrequencies = false;
+    }
+}
+
+/**
+ * Gate a staged frequency table before it replaces the live one. It has to
+ * parse as a non-empty array of rows, and it may not have collapsed relative to
+ * what is already being served.
+ */
+function inspectStagedTable(stagedPath, liveRows) {
+    let rows;
+    try {
+        rows = JSON.parse(fs.readFileSync(stagedPath, 'utf8'));
+    } catch (e) {
+        return { ok: false, why: `unreadable (${e.message})` };
+    }
+    if (!Array.isArray(rows)) return { ok: false, why: 'not an array of frequency rows' };
+    if (!rows.length)         return { ok: false, why: 'no frequencies' };
+
+    if (MIN_FREQ_ROW_RATIO > 0 && liveRows > 0) {
+        const floor = Math.floor(liveRows * MIN_FREQ_ROW_RATIO);
+        if (rows.length < floor) {
+            return { ok: false, why: `collapsed from ${liveRows} rows to ${rows.length} ` +
+                                     `(below the ${MIN_FREQ_ROW_RATIO} floor of ${floor}); ` +
+                                     `set NASR_MIN_ROW_RATIO=0 to accept it anyway` };
+        }
+    }
+    return { ok: true, rows: rows.length };
+}
+
+/**
+ * Which tables predate `cycle` and so are worth rebuilding.
+ *
+ * Staleness is read from the mtime of the copy on the data volume - the file
+ * this job would write - because the tables carry no cycle of their own (they
+ * are bare JSON arrays, and wrapping them would change their shape for every
+ * reader). A file written during a cycle was built from that cycle's data,
+ * which is all this needs. A missing or unreadable one counts as stale, so an
+ * absent table is fetched rather than left to the image copy forever.
+ */
+function staleTables(cycle) {
+    return FREQUENCY_TABLES.filter(t => {
+        let built;
+        try {
+            built = currentNasrCycle(new Date(fs.statSync(path.join(DATA_DIR, t.file)).mtimeMs));
+        } catch {
+            return true;
+        }
+        return built < cycle;
+    });
+}
+
 /** Prune raw observations, and vacuum if that freed a lot of space. */
 export function runPrune() {
     try {
@@ -209,16 +444,12 @@ export function startMaintenance() {
     state.startedAt = Date.now();
 
     if (PRUNE_INTERVAL_MIN > 0) {
-        const t = setInterval(runPrune, PRUNE_INTERVAL_MIN * 60_000);
-        t.unref?.();
-        timers.push(t);
+        timers.push(scheduleEvery(PRUNE_INTERVAL_MIN * 60_000, runPrune));
         console.log(`[Maintenance] prune every ${PRUNE_INTERVAL_MIN} min`);
     }
 
     if (REBUILD_INTERVAL_HRS > 0) {
-        const t = setInterval(() => { rebuildArtifacts(); }, REBUILD_INTERVAL_HRS * 3600_000);
-        t.unref?.();
-        timers.push(t);
+        timers.push(scheduleEvery(REBUILD_INTERVAL_HRS * 3600_000, () => { rebuildArtifacts(); }));
         console.log(`[Maintenance] rebuild every ${REBUILD_INTERVAL_HRS} h`);
 
         // Seed the sample counter so the first scheduled rebuild is not skipped
@@ -228,11 +459,33 @@ export function startMaintenance() {
         try { lastRebuildSamples = observatoryStats().cellSamples || 0; } catch { /* db not open yet */ }
     }
 
+    if (NASR_REFRESH_HRS > 0) {
+        timers.push(scheduleEvery(NASR_REFRESH_HRS * 3600_000,
+                                  () => { refreshFrequencyTables({ force: true }); }));
+        console.log(`[Maintenance] NASR frequency refresh every ${NASR_REFRESH_HRS} h`);
+
+        // A 28-day interval fires only in a container that stays up for 28 days,
+        // so also catch up at boot when the tables predate the current cycle -
+        // which is the normal state of a container built from the committed
+        // snapshots. Delayed, not immediate: startup is busy enough, and the
+        // tables being one cycle old for five more minutes costs nothing.
+        const cycle = currentNasrCycle();
+        const stale = staleTables(cycle);
+        if (stale.length) {
+            console.log(`[Maintenance] ${stale.map(t => t.file).join(', ')} ` +
+                        `${stale.length === 1 ? 'predates' : 'predate'} cycle ${cycle}; ` +
+                        `refreshing in ${NASR_BOOT_CHECK_DELAY_MS / 60_000} min`);
+            const boot = setTimeout(() => { refreshFrequencyTables(); }, NASR_BOOT_CHECK_DELAY_MS);
+            boot.unref?.();
+            timers.push(() => clearTimeout(boot));
+        }
+    }
+
     return state;
 }
 
 export function stopMaintenance() {
-    for (const t of timers) clearInterval(t);
+    for (const cancel of timers) cancel();
     timers.length = 0;
 }
 
@@ -240,12 +493,19 @@ export function maintenanceState() {
     return {
         ...state,
         rebuilding,
+        refreshingFrequencies,
+        // What is actually being served, and from which copy. A zero row count
+        // here is the symptom of a table that never seeded or never refreshed.
+        frequencyTables: frequencyTables(),
+        nasrCycle: currentNasrCycle(),
         config: {
             pruneIntervalMinutes: PRUNE_INTERVAL_MIN,
             rebuildIntervalHours: REBUILD_INTERVAL_HRS,
             rebuildMinNewSamples: REBUILD_MIN_NEW,
             vacuumAfterDeletes: VACUUM_AFTER_DELETES,
-            minPolygonRatio: MIN_POLYGON_RATIO
+            minPolygonRatio: MIN_POLYGON_RATIO,
+            nasrRefreshIntervalHours: NASR_REFRESH_HRS,
+            nasrMinRowRatio: MIN_FREQ_ROW_RATIO
         }
     };
 }

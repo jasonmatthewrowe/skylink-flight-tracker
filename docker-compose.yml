@@ -56,6 +56,13 @@ services:
       # --- maintenance schedule ---
       PRUNE_INTERVAL_MINUTES: "${PRUNE_INTERVAL_MINUTES:-60}"
       REBUILD_INTERVAL_HOURS: "${REBUILD_INTERVAL_HOURS:-24}"
+      # How often to rebuild the two FAA frequency tables from the current NASR
+      # 28-day subscriber cycle. One cycle by default, because that is exactly
+      # how often the source changes; anything shorter re-downloads the same
+      # data. The tables are also checked at boot and refreshed if they predate
+      # the current cycle, so a container restarted weekly still keeps up.
+      # 0 disables the refresh and serves whatever is on the volume.
+      NASR_REFRESH_INTERVAL_HOURS: "${NASR_REFRESH_INTERVAL_HOURS:-672}"
 
       # --- feed supervision ---
       # Reconnect backoff, in seconds, for ordinary drops. Doubles with jitter

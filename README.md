@@ -113,8 +113,10 @@ instead of retrying.
   in `backend/data/faaFrequencies.js` (~17% of sectors) is now superseded by the
   NASR tables.
 
-  Both tables are committed, so a fresh clone works offline. To refresh them
-  after a 28-day cycle, from `backend/`:
+  Both tables are committed, so a fresh clone works offline, and in the
+  container they are refreshed on the FAA's own 28-day cycle — see
+  [keeping itself current](#keeping-itself-current). To rebuild them by hand,
+  from `backend/`:
 
   ```
   node buildFaaFrequencies.js        # ARTCC transmitters   -> artccFrequencies.json
@@ -122,9 +124,12 @@ instead of retrying.
   ```
 
   Both work out the current cycle from the date; pass `--cycle YYYY-MM-DD` to
-  pin one, or `--zip PATH` to parse a zip you already have. Note that Node's
-  `https` does not read proxy environment variables, so behind a proxy, fetch
-  the zip with `curl` and pass `--zip`.
+  pin one, `--zip PATH` to parse a zip you already have, or `--out PATH` to
+  write somewhere else. Note that Node's `https` does not read proxy environment
+  variables, so behind a proxy, fetch the zip with `curl` and pass `--zip`.
+  Output goes to `$SKYLINK_DATA_DIR` when that is set, so a rebuild run inside
+  the container lands on the volume rather than failing against root-owned
+  `/app/data`.
 - `backend/data/ZKC.sct2` is referenced by `server.js` but absent, and
   `ZLA.sct2` is empty, so sct2 sub-sector geometry is effectively unused.
 - **The observatory is one 3.8 h daytime window** (16:00–19:00 UTC). Sectors
@@ -268,12 +273,15 @@ node backfillAggregates.js      # replays raw rows through the same logic
 
 ### Keeping itself current
 
-`maintenance.js` runs two jobs inside the container:
+`maintenance.js` runs three jobs inside the container:
 
 - **prune** (hourly) drops raw observations past the retention window, and
   vacuums after a large delete.
 - **rebuild** (daily) regenerates `sectors.geojson` and `handoffs.json` from the
   aggregates, then hot-reloads them in place — no restart, no stale map.
+- **NASR refresh** (every 28 days) rebuilds `artccFrequencies.json` and
+  `terminalFrequencies.json` from the current FAA subscriber cycle, then
+  hot-reloads them.
 
 The rebuild matters more than it sounds. A graph built from one afternoon
 predicts evening handoffs poorly, because sectors *combine* overnight; running
@@ -289,6 +297,33 @@ and the map has not collapsed to under `REBUILD_MIN_POLYGON_RATIO` (default
 1,741-polygon map with a 1-polygon one when the graph build failed afterwards —
 and still report failure. A rejected rebuild now costs freshness and nothing
 else; the reason lands in `maintenance.lastRebuildError`.
+
+The frequency tables are the one set of artifacts that goes stale on someone
+else's clock: the committed snapshots are right the day they are built and wrong
+four weeks later, and nothing about a running collector notices. The refresh is
+staged and gated the same way, but **per table** rather than both-or-nothing —
+one comes from NASR's AFF file and the other from TWR, nothing joins them, so a
+cycle directory carrying one but not yet the other refreshes what it can. A
+table that will not parse, is empty, or has fallen below `NASR_MIN_ROW_RATIO`
+(default `0.5`) of the rows being served is rejected, because an out-of-date
+table beats an empty one — an empty one means no candidate frequencies at all.
+Reasons land in `maintenance.lastFrequencyRefreshError`, and
+`maintenance.frequencyTables` reports which copy of each table is live and how
+many rows it holds.
+
+Both tables live on the data volume, seeded from the image on first run. They
+have to: `/app/data` is root-owned while the server runs as PUID/PGID, so a
+refresh written beside the code would fail for want of permission and the
+schedule would appear to work while refreshing nothing — the bug that moved
+`flightCache.json` onto the volume. `sectorFrequency.js` reads the volume's copy
+in preference to the baked one and falls back to the baked one, so a bare clone
+with no volume still serves frequencies.
+
+Because a 28-day timer never fires in a container that is restarted weekly, the
+tables are also checked at boot and refreshed once (five minutes in, to keep the
+download off the startup path) if they predate the current cycle. Set
+`NASR_REFRESH_INTERVAL_HOURS=0` to disable the refresh entirely and serve
+whatever is on the volume.
 
 ### Staying connected
 

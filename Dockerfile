@@ -67,10 +67,17 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 
 # The baked artifacts are the seed for an empty volume. The entrypoint copies
 # them into /data on first run, after which /data is authoritative and the
-# scheduled rebuild keeps it current. Only the generated artifacts are seeded:
-# the modules that live in backend/data/ are code and stay in the image.
+# scheduled rebuild and NASR refresh keep it current. Only the generated
+# artifacts are seeded: the modules that live in backend/data/ are code and stay
+# in the image.
+#
+# The two frequency tables are here for the same reason as the map and graph,
+# not because they are collected: they are refreshed on the FAA's 28-day cycle
+# by maintenance.js, which cannot write to /app/data (root-owned, while the
+# process runs as PUID/PGID). The image copy stays put as the fallback
+# sectorFrequency.js reads when the volume has neither.
 RUN mkdir -p /seed /data \
-    && for f in sectors.geojson handoffs.json; do \
+    && for f in sectors.geojson handoffs.json artccFrequencies.json terminalFrequencies.json; do \
            [ -f "data/$f" ] && cp -a "data/$f" /seed/ || true; \
        done \
     && java -version \

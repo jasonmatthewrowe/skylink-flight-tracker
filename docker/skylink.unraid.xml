@@ -90,6 +90,10 @@
           Description="How often to rebuild the sector map and handoff graph from collected data, then hot-reload them without a restart. 0 disables."
           Type="Variable" Display="advanced" Required="false" Mask="false">24</Config>
 
+  <Config Name="NASR Refresh Interval Hours" Target="NASR_REFRESH_INTERVAL_HOURS" Default="672" Mode=""
+          Description="How often to rebuild the FAA frequency tables from the current NASR 28-day subscriber cycle, then hot-reload them without a restart. 672 hours is one cycle, which is exactly how often the source data changes. The tables are also checked at startup and refreshed if they predate the current cycle, so a container that is restarted often still keeps up. Needs outbound HTTPS to nfdc.faa.gov. 0 disables the refresh and serves the tables already on the volume."
+          Type="Variable" Display="advanced" Required="false" Mask="false">672</Config>
+
   <Config Name="Prune Interval Minutes" Target="PRUNE_INTERVAL_MINUTES" Default="60" Mode=""
           Description="How often to drop raw observations older than the retention window. 0 disables."
           Type="Variable" Display="advanced" Required="false" Mask="false">60</Config>

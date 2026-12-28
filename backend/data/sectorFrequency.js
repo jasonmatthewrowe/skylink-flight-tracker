@@ -24,6 +24,53 @@ import { getPolygon, getCentroid, containsPoint, overlyingCenter } from './secto
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+// Where to read the two NASR tables from.
+//
+// They are committed beside this module so a bare clone works offline, but in
+// the container they are refreshed on a 28-day schedule by maintenance.js, and
+// a refresh cannot write here: /app/data is root-owned while the process runs
+// as PUID/PGID, so a write next to the code fails silently (the same bug that
+// moved flightCache.json onto the volume). The refresh therefore writes to the
+// data volume, and the volume's copy wins when it exists.
+//
+// Falling back to __dirname is not just for dev. A container whose entrypoint
+// has not seeded the volume yet, or one started with no volume at all, still
+// has the baked copy and still serves frequencies.
+const DATA_DIR = process.env.SKYLINK_DATA_DIR || __dirname;
+
+/** The live path for a table: the volume's copy if present, else the baked one. */
+function tablePath(name) {
+    const onVolume = path.join(DATA_DIR, name);
+    if (fs.existsSync(onVolume)) return onVolume;
+    return path.join(__dirname, name);
+}
+
+/**
+ * Read a table, or warn and serve none.
+ *
+ * A table that will not parse used to throw out of here and so out of every
+ * frequency lookup, taking /api/handoffs down with it. A missing table has
+ * always degraded to an empty list instead, and a damaged one is the same
+ * situation - no candidates, which the caller already handles - so it is
+ * treated the same way. The scheduled refresh repairs it on its next run.
+ */
+function readTable(name, hint) {
+    const p = tablePath(name);
+    let rows = [];
+    try {
+        if (fs.existsSync(p)) rows = JSON.parse(fs.readFileSync(p, 'utf8'));
+    } catch (e) {
+        console.warn(`[Frequencies] ${p} is unreadable (${e.message}) - candidates unavailable`);
+        return [];
+    }
+    if (!Array.isArray(rows)) {
+        console.warn(`[Frequencies] ${p} is not an array of frequency rows - candidates unavailable`);
+        return [];
+    }
+    if (!rows.length) console.warn(`[Frequencies] No frequencies at ${p} - run: node ${hint}`);
+    return rows;
+}
+
 let TERMINAL = null;
 /**
  * NASR terminal (approach/departure) frequencies, built by
@@ -32,11 +79,7 @@ let TERMINAL = null;
  */
 function loadTerminal() {
     if (TERMINAL) return TERMINAL;
-    const p = path.join(__dirname, 'terminalFrequencies.json');
-    TERMINAL = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : [];
-    if (!TERMINAL.length) {
-        console.warn(`[Frequencies] No terminal table at ${p} - run: node buildTerminalFrequencies.js`);
-    }
+    TERMINAL = readTable('terminalFrequencies.json', 'buildTerminalFrequencies.js');
     return TERMINAL;
 }
 
@@ -93,13 +136,11 @@ function rankTerminal(facility, lat, lon, limit, polygon) {
 let TABLE = null;
 function load() {
     if (TABLE) return TABLE;
-    // Resolved against this module, not the process's working directory. The
-    // NASR table ships with the code and never moves to the data volume, so a
-    // cwd-relative path silently yielded an empty table (and so no candidate
-    // frequencies at all) for anything launched from outside backend/.
-    const p = path.join(__dirname, 'artccFrequencies.json');
-    TABLE = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : [];
-    if (!TABLE.length) console.warn(`[Frequencies] No NASR table at ${p} - candidates unavailable`);
+    // Resolved against this module or the data volume, never the process's
+    // working directory: a cwd-relative path silently yielded an empty table
+    // (and so no candidate frequencies at all) for anything launched from
+    // outside backend/.
+    TABLE = readTable('artccFrequencies.json', 'buildFaaFrequencies.js');
     return TABLE;
 }
 
@@ -227,4 +268,32 @@ export function candidateFrequenciesForSector(facility, sector, band, limit = 5,
     const over = overlyingCenter(lon, lat, band);
     if (!over || over === facility) return own;
     return rankCandidates(over, lat, lon, band, limit, polygon, true);
+}
+
+/**
+ * Drop the cached tables so the next lookup re-reads them from disk.
+ *
+ * Called after maintenance.js swaps in a freshly built table, mirroring
+ * sectorGeometry.reload(): a collector is expected to run for months, and a
+ * 28-day refresh that only took effect on the next restart would mostly never
+ * take effect at all.
+ *
+ * @returns {object} the row counts now being served, as frequencyTables()
+ */
+export function reloadFrequencyTables() {
+    TABLE = null;
+    TERMINAL = null;
+    return frequencyTables();
+}
+
+/**
+ * What is currently being served, for /api/health: which copy of each table
+ * won (the volume's or the baked one) and how many rows it holds. A zero row
+ * count is the symptom to look for — it means candidates are unavailable.
+ */
+export function frequencyTables() {
+    return {
+        artcc:    { path: tablePath('artccFrequencies.json'),    rows: load().length },
+        terminal: { path: tablePath('terminalFrequencies.json'), rows: loadTerminal().length }
+    };
 }

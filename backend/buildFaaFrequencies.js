@@ -10,12 +10,15 @@
 // What it gives is every real frequency for a center with a position and an
 // altitude stratum, which can be narrowed against an observed sector polygon.
 //
-// Usage: node buildFaaFrequencies.js [--cycle YYYY-MM-DD] [--zip PATH]
+// Usage: node buildFaaFrequencies.js [--cycle YYYY-MM-DD] [--zip PATH] [--out PATH]
 //
 // --cycle defaults to the current 28-day cycle, worked out from the date.
 // --zip reads an already-downloaded AFF.zip instead of fetching one, for an
 // offline rebuild or where outbound HTTPS is proxied (Node's https module does
 // not read the proxy environment that curl does).
+// --out writes somewhere other than the data directory. The scheduled refresh
+// in maintenance.js uses it to build beside the live table and swap only after
+// the result has been checked.
 import https from 'https';
 import fs from 'fs';
 import path from 'path';
@@ -29,9 +32,13 @@ const argOf = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1]
 const CYCLE = argOf('--cycle', currentNasrCycle());
 const URL = `https://nfdc.faa.gov/webContent/28DaySub/${CYCLE}/AFF.zip`;
 // Absolute, so a rebuild works whatever directory it is launched from - the
-// scheduled rebuild does not run from backend/.
-const WORK = path.join(__dirname, 'data', '_nasr');
-const OUT = path.join(__dirname, 'data', 'artccFrequencies.json');
+// scheduled rebuild does not run from backend/. The data volume rather than
+// backend/data when one is mounted: in the container that directory is
+// root-owned and the process runs as PUID/PGID, so both the download and the
+// output would fail there.
+const DATA_DIR = process.env.SKYLINK_DATA_DIR || path.join(__dirname, 'data');
+const WORK = path.join(DATA_DIR, '_nasr');
+const OUT = argOf('--out', path.join(DATA_DIR, 'artccFrequencies.json'));
 
 // DD-MM-SS.sss[NSEW] -> signed decimal degrees
 function dms(s) {

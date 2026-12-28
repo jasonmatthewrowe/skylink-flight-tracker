@@ -19,7 +19,10 @@
 // Matching geographically - is this transmitter inside the sector's observed
 // polygon - resolves both cases without a hand-maintained code map.
 //
-// Usage: node buildTerminalFrequencies.js [--cycle YYYY-MM-DD] [--zip PATH]
+// Usage: node buildTerminalFrequencies.js [--cycle YYYY-MM-DD] [--zip PATH] [--out PATH]
+//
+// --out writes somewhere other than the data directory, as used by the
+// scheduled refresh in maintenance.js to stage a table before swapping it in.
 //
 // --cycle defaults to the current 28-day cycle, worked out from the date.
 // --zip reads an already-downloaded TWR.zip instead of fetching one, for an
@@ -38,8 +41,12 @@ const argOf = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1]
 
 const CYCLE = argOf('--cycle', currentNasrCycle());
 const URL   = `https://nfdc.faa.gov/webContent/28DaySub/${CYCLE}/TWR.zip`;
-const WORK  = path.join(__dirname, 'data', '_nasr');
-const OUT   = argOf('--out', path.join(__dirname, 'data', 'terminalFrequencies.json'));
+// The data volume rather than backend/data when one is mounted: in the
+// container that directory is root-owned and the process runs as PUID/PGID, so
+// both the download and the output would fail there.
+const DATA_DIR = process.env.SKYLINK_DATA_DIR || path.join(__dirname, 'data');
+const WORK  = path.join(DATA_DIR, '_nasr');
+const OUT   = argOf('--out', path.join(DATA_DIR, 'terminalFrequencies.json'));
 
 // NASR fixed-width columns, verified against the 2026-12-24 cycle.
 const COL = { key: [4, 8], freq: [8, 52], use: [52, 100] };
