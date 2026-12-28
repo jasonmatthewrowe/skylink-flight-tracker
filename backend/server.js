@@ -4,11 +4,13 @@ import { fetchFlight, fetchFromRadar } from 'flightradar24-client';
 import fs from 'fs';
 import * as turf from '@turf/turf';
 import * as cheerio from 'cheerio';
-import puppeteer from 'puppeteer-core';
 import { parseSct2File } from './sct2Parser.js';
 import { startSwimConsumer, flightSectorCache, timestampCache } from './swimConsumer.js';
 import { getLiveAtcUrl } from './data/liveatcFeeds.js';
 import { getFaaFrequency, getTraconFrequency } from './data/faaFrequencies.js';
+import { candidateFrequencies, candidateFrequenciesForSector } from './data/sectorFrequency.js';
+import * as sectorGeometry from './data/sectorGeometry.js';
+import { predictNextSector, graphAvailable, graphMeta } from './data/handoffGraph.js';
 
 function getChromePath() {
     const paths = [
@@ -34,7 +36,12 @@ startSwimConsumer();
 const centerFrequenciesMap = new Map();
 const sectorFrequencyMap = new Map(); // key: "ZDV_28" -> { name, freq }
 import('https').then(https => {
-    https.get('https://raw.githubusercontent.com/vatsimnetwork/vatspy-data-project/master/VATSpy.dat', (res) => {
+    const req = https.get('https://raw.githubusercontent.com/vatsimnetwork/vatspy-data-project/master/VATSpy.dat', (res) => {
+        if (res.statusCode !== 200) {
+            console.error(`[VATSpy] Download failed: HTTP ${res.statusCode} - sector frequencies unavailable`);
+            res.resume();
+            return;
+        }
         let data = '';
         res.on('data', chunk => data += chunk);
         res.on('end', () => {
@@ -60,8 +67,19 @@ import('https').then(https => {
                     }
                 }
             }
-            console.log(`[VATSpy] Loaded ${sectorFrequencyMap.size} sector frequencies across ${centerFrequenciesMap.size} centers`);
+            if (sectorFrequencyMap.size === 0) {
+                // VATSpy.dat dropped its [ATC] section upstream; the file now only
+                // carries [Airports] [Countries] [FIRs] [IDL] [UIRs]. Sector
+                // frequencies fall back to data/faaFrequencies.js, which is partial.
+                console.warn('[VATSpy] No [ATC] section in VATSpy.dat - upstream format changed.');
+                console.warn('[VATSpy] Sector frequencies now come only from data/faaFrequencies.js (partial coverage).');
+            } else {
+                console.log(`[VATSpy] Loaded ${sectorFrequencyMap.size} sector frequencies across ${centerFrequenciesMap.size} centers`);
+            }
         });
+    });
+    req.on('error', (e) => {
+        console.error(`[VATSpy] Download error: ${e.message} - sector frequencies unavailable`);
     });
 });
 
@@ -207,45 +225,12 @@ app.get('/api/track', async (req, res) => {
         
         let liveAtcLink = icaoId ? `https://www.liveatc.net/search/?icao=${icaoId}` : null;
         
-        let scrapedFeeds = [];
-        if (liveAtcLink) {
-            let browser;
-            try {
-                const chromePath = getChromePath();
-                if (chromePath) {
-                    browser = await puppeteer.launch({
-                        executablePath: chromePath,
-                        headless: 'new',
-                        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-blink-features=AutomationControlled']
-                    });
-                    const page = await browser.newPage();
-                    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
-                    await page.goto(liveAtcLink, { waitUntil: 'domcontentloaded', timeout: 30000 });
-                    await new Promise(r => setTimeout(r, 2000)); // allow cloudflare buffer
-                    const content = await page.content();
-                    await browser.close();
-
-                    const $ = cheerio.load(content);
-                    $('table tr').each((i, el) => {
-                        const htmlContent = $(el).html() || '';
-                        if (htmlContent.includes('/play/')) {
-                            const title = $(el).find('td:nth-child(1)').text().replace(/\s+/g, ' ').trim();
-                            const listenHref = $(el).find('a[href^="/play/"]').first().attr('href');
-                            
-                            if (title && listenHref && icaoId && title.toUpperCase().includes(icaoId.toUpperCase())) {
-                                scrapedFeeds.push({
-                                    title: title,
-                                    listenUrl: `https://www.liveatc.net${listenHref}`
-                                });
-                            }
-                        }
-                    });
-                }
-            } catch (err) {
-                console.error("Puppeteer Scrape Error: ", err.message);
-                if (browser) await browser.close();
-            }
-        }
+        // LiveATC is linked to, never fetched. Their Terms of Use prohibit
+        // scraping, and audio streams may not be used in third-party products.
+        // This previously launched headless Chrome with a spoofed user agent
+        // and AutomationControlled disabled to get past Cloudflare; that was a
+        // TOU violation and has been removed. Users click through to LiveATC.
+        const scrapedFeeds = [];
 
         let phase = 'Enroute Center';
         let suggestedLink = liveAtcLink;
@@ -285,14 +270,62 @@ app.get('/api/track', async (req, res) => {
             }
         }
 
+        // NASR has no sector->frequency mapping, so when the curated table
+        // misses we offer the nearest same-stratum frequencies for the center
+        // as a ranked shortlist, each with a LiveATC search link to try.
+        // Altitude band drives both the frequency stratum and which slice of
+        // the handoff graph to predict from.
+        const band = altitude >= 34000 ? 'SUPER' : altitude >= 24000 ? 'HIGH' : 'LOW';
+
+        let freqCandidates = [];
+        if (!sectorFrequency && activeSubSector && targetFlight) {
+            // Prefer transmitters inside this sector's own polygon; fall back
+            // to nearest-to-aircraft when the sector was never observed.
+            const m = activeSubSector.match(/^([A-Z0-9]{3})\s+Sector\s+([A-Z0-9]+)$/i);
+            try {
+                if (m) {
+                    freqCandidates = candidateFrequenciesForSector(
+                        m[1].toUpperCase(), m[2].toUpperCase(), band, 5,
+                        { lat: targetFlight.latitude, lon: targetFlight.longitude });
+                } else {
+                    const fac = (activeSubSector.match(/^([A-Z]{3})/) || [])[1];
+                    if (fac && targetFlight.latitude != null) {
+                        freqCandidates = candidateFrequencies(
+                            fac, targetFlight.latitude, targetFlight.longitude, band, 5);
+                    }
+                }
+            } catch (e) { freqCandidates = []; }
+        }
+
+        // TOU-clean: hand the user a LiveATC search link for the frequency.
+        // Generating a URL is not scraping; nothing is fetched from LiveATC.
+        const liveAtcFreqSearch = sectorFrequency && sectorFrequency.freq
+            ? `https://www.liveatc.net/search/f.php?freq=${encodeURIComponent(sectorFrequency.freq)}`
+            : null;
+
+        // Where this flight is most likely handed off next, from the observed
+        // handoff graph. Band-specific when that band has enough evidence.
+        const nextSectors = activeSubSector
+            ? predictNextSector(activeSubSector, {
+                band,
+                lat: targetFlight.latitude,
+                lon: targetFlight.longitude,
+                limit: 3
+            })
+            : null;
+
         res.json({
             flight: targetFlight,
             atc: {
                 phase,
+                band,
+                nextSectors,
                 artcc: currentArtcc ? currentArtcc.properties : null,
                 activeSubSector: activeSubSector,
                 sectorTimestamp: callsign ? timestampCache.get(callsign) || null : null,
                 sectorFrequency,
+                liveAtcFreqSearch,
+                freqCandidates,
                 traconInfo,
                 matchedLiveAtcUrl,
                 fallbackFrequencies: currentArtcc && !activeSubSector ? centerFrequenciesMap.get(currentArtcc.properties.id) : null,
@@ -424,7 +457,83 @@ app.get('/api/data', (req, res) => {
     res.send(html);
 });
 
+// ---------------------------------------------------------------------------
+// Sector observatory: polygons derived from observed SWIM track positions.
+// ---------------------------------------------------------------------------
+
+/**
+ * GET /api/sectors?band=SUPER&facility=ZAU
+ * Returns observed sector polygons. Band is required in practice because
+ * sectors overlap vertically - without it the map is an unreadable pile.
+ */
+app.get('/api/sectors', (req, res) => {
+    if (!sectorGeometry.available()) {
+        return res.status(503).json({
+            error: 'Sector polygons not built yet. Run: node buildSectorMap.js'
+        });
+    }
+
+    const band = (req.query.band || '').toUpperCase();
+    const facility = (req.query.facility || '').toUpperCase();
+    const VALID_BANDS = ['LOW', 'HIGH', 'SUPER'];
+    if (band && !VALID_BANDS.includes(band)) {
+        return res.status(400).json({ error: `band must be one of ${VALID_BANDS.join(', ')}` });
+    }
+
+    const features = sectorGeometry.featuresFor(band, facility);
+    res.json({
+        type: 'FeatureCollection',
+        meta: { band: band || 'ALL', facility: facility || 'ALL', count: features.length },
+        features
+    });
+});
+
+/** GET /api/sectors/meta - what the observatory actually covers. */
+app.get('/api/sectors/meta', (req, res) => {
+    const s = sectorGeometry.summary();
+    res.json({
+        polygons: s.polygons,
+        error: s.error,
+        handoffGraph: graphAvailable() ? graphMeta() : null,
+        facilities: s.facilities
+    });
+});
+
+/**
+ * GET /api/handoffs?sector=ZAU/76&band=SUPER
+ * Direct next-sector lookup, independent of any live flight.
+ */
+app.get('/api/handoffs', (req, res) => {
+    const { sector, band, lat, lon } = req.query;
+    if (!sector) return res.status(400).json({ error: 'sector is required, e.g. ZAU/76 or "ZAU Sector 76"' });
+    const result = predictNextSector(sector, {
+        band: band ? String(band).toUpperCase() : undefined,
+        lat: lat != null ? Number(lat) : undefined,
+        lon: lon != null ? Number(lon) : undefined,
+        limit: Number(req.query.limit) || 5
+    });
+    res.json(result);
+});
+
 const PORT = 3001;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
     console.log(`Backend listening on port ${PORT}`);
+});
+
+// Windows lets a second process bind a port that is already listening
+// (SO_REUSEADDR behaves differently from POSIX), so a duplicate collector can
+// run for a while looking healthy - still ingesting SWIM, but with the API
+// silently unreachable. Fail loudly instead: exit non-zero so collect.bat's
+// loop, or the scheduled task's restart policy, retries rather than leaving a
+// half-working instance behind.
+server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+        console.error(`[FATAL] Port ${PORT} is already in use - another collector is running.`);
+        console.error(`        Check: Get-ScheduledTask -TaskName 'SkyLink Collector'`);
+        console.error(`        A previous collector's node.exe can outlive its cmd.exe parent;`);
+        console.error(`        stop that process before starting a new one.`);
+    } else {
+        console.error(`[FATAL] Server error: ${err.code || ''} ${err.message}`);
+    }
+    process.exit(1);
 });

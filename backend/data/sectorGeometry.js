@@ -1,0 +1,120 @@
+/**
+ * sectorGeometry.js — single owner of data/sectors.geojson.
+ *
+ * The observed sector polygons are wanted in three places (the map API, the
+ * handoff predictor's centroids, and frequency matching), and the file is
+ * 1.2 MB, so it is parsed once here and shared.
+ *
+ * Sectors are keyed by (facility, sector, band) because they overlap
+ * vertically — "ZAU/76" is a different shape at LOW than at SUPER.
+ */
+
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import * as turf from '@turf/turf';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const GEO_PATH = path.join(__dirname, 'sectors.geojson');
+
+let geo = null;
+let loadError = null;
+const byKey = new Map();        // "FAC/SEC|BAND" -> feature
+const byBand = new Map();       // "BAND" and "BAND|FAC" -> [features]
+const centroidCache = new Map();
+
+function load() {
+    if (geo || loadError) return geo;
+    try {
+        geo = JSON.parse(fs.readFileSync(GEO_PATH, 'utf8'));
+        for (const f of geo.features) {
+            const { facility, sector, band } = f.properties;
+            byKey.set(`${facility}/${sector}|${band}`, f);
+            for (const k of [band, `${band}|${facility}`]) {
+                if (!byBand.has(k)) byBand.set(k, []);
+                byBand.get(k).push(f);
+            }
+        }
+        console.log(`[Sectors] Loaded ${geo.features.length} observed sector polygons`);
+    } catch (e) {
+        loadError = e;
+        console.warn(`[Sectors] No sector polygons (${e.code || e.message}). Run: node buildSectorMap.js`);
+    }
+    return geo;
+}
+
+export function available() {
+    return !!load();
+}
+
+export function allFeatures() {
+    return load() ? geo.features : [];
+}
+
+/** Features for a band, optionally narrowed to one facility. */
+export function featuresFor(band, facility) {
+    load();
+    if (!band) return allFeatures();
+    return byBand.get(facility ? `${band}|${facility}` : band) || [];
+}
+
+/**
+ * The polygon for a sector. Falls back to another band's shape when the
+ * requested band was never observed, since an approximate footprint beats
+ * none for containment tests.
+ */
+export function getPolygon(facility, sector, band) {
+    load();
+    if (!geo) return null;
+    if (band) {
+        const exact = byKey.get(`${facility}/${sector}|${band}`);
+        if (exact) return exact;
+    }
+    for (const b of ['HIGH', 'SUPER', 'LOW']) {
+        const f = byKey.get(`${facility}/${sector}|${b}`);
+        if (f) return f;
+    }
+    return null;
+}
+
+/** Centroid [lon, lat] for a sector, band-specific where available. */
+export function getCentroid(facility, sector, band) {
+    const cacheKey = `${facility}/${sector}|${band || '*'}`;
+    if (centroidCache.has(cacheKey)) return centroidCache.get(cacheKey);
+    const poly = getPolygon(facility, sector, band);
+    let c = null;
+    if (poly) {
+        try { c = turf.centroid(poly).geometry.coordinates; } catch { c = null; }
+    }
+    centroidCache.set(cacheKey, c);
+    return c;
+}
+
+/** Is this point inside this sector's polygon? */
+export function containsPoint(polygon, lon, lat) {
+    if (!polygon) return false;
+    try {
+        return turf.booleanPointInPolygon(turf.point([lon, lat]), polygon);
+    } catch {
+        return false;
+    }
+}
+
+/** Coverage summary, for /api/sectors/meta. */
+export function summary() {
+    load();
+    const facilities = new Map();
+    for (const f of allFeatures()) {
+        const { facility, sector, band } = f.properties;
+        if (!facilities.has(facility)) facilities.set(facility, { sectors: new Set(), bands: new Set() });
+        facilities.get(facility).sectors.add(sector);
+        facilities.get(facility).bands.add(band);
+    }
+    return {
+        polygons: allFeatures().length,
+        error: loadError ? (loadError.code || loadError.message) : null,
+        facilities: [...facilities]
+            .map(([id, v]) => ({ id, sectors: v.sectors.size, bands: [...v.bands].sort() }))
+            .sort((a, b) => b.sectors - a.sectors)
+    };
+}
