@@ -86,9 +86,12 @@ instead of retrying.
   the holdout figure is the one to trust. Coverage is good - only 0.4% of
   centre handoffs hit a sector the graph has never seen. Treat it as a
   shortlist of frequencies to have open, not an answer.
-- Predicted frequencies are the nearest same-stratum FAA transmitters to the
-  predicted sector's centroid. NASR publishes no sector→frequency mapping, so
-  these are candidates, not the working frequency.
+- NASR publishes no sector→frequency mapping, so frequencies are inferred, not
+  looked up. Candidates are ranked by containment first - a transmitter inside
+  the sector's own observed polygon, which covers 80% of centre sector-bands -
+  then by distance to the centroid for the rest. Containment changes the top
+  pick for ~10% of centre sector-bands versus ranking by distance alone. They
+  remain candidates, not the working frequency.
 
 ## Sector observatory
 
@@ -97,9 +100,18 @@ off the live SWIM feed, not from published geometry (the FAA does not publish
 sector boundaries in any usable open form).
 
 ```powershell
+powershell -ExecutionPolicy Bypass -File scripts\Install-CollectorTask.ps1
+```
+
+That registers the collector as a Scheduled Task: it starts at logon, restarts
+itself on failure, and survives its console window being closed. Use it rather
+than running `collect.bat` by hand - the collector died twice during the first
+collection run precisely because it lived in a window that had to stay open.
+Add `-AtStartup` to also run before logon (Windows will ask for a password to
+do that), or `-Remove` to unregister.
+
+```powershell
 cd backend
-..\collect.bat            # detached collector, logs + auto-restart
-                          # (or just: node server.js - collects while it runs)
 node progress.js          # how much usable data so far
 node buildSectorMap.js    # observations -> data/sectors.geojson
 node buildHandoffGraph.js # observations -> data/handoffs.json
@@ -132,6 +144,7 @@ genuine neighbours reverse ~0%, so the threshold between them is uncontentious.
 ```
 backend/   Express API, SWIM consumer, sector data
 client/    React UI
+scripts/   Install-CollectorTask.ps1 - durable collector as a Scheduled Task
 start-servers.bat   launches both dev servers
 push-to-github.bat  convenience push to origin/master
 ```

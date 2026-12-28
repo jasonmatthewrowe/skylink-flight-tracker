@@ -12,12 +12,11 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import * as turf from '@turf/turf';
-import { candidateFrequencies } from './sectorFrequency.js';
+import { candidateFrequenciesForSector } from './sectorFrequency.js';
+import { getCentroid } from './sectorGeometry.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const GRAPH_PATH = path.join(__dirname, 'handoffs.json');
-const SECTORS_PATH = path.join(__dirname, 'sectors.geojson');
 
 /** Below this many band-specific samples, fall back to the overall ranking. */
 const MIN_BAND_SAMPLES = 8;
@@ -37,49 +36,6 @@ function load() {
         console.warn(`[Handoff] No handoff graph available (${e.code || e.message}). ` +
                      `Run: node buildHandoffGraph.js`);
     }
-}
-
-/**
- * Centroids of the observed sector polygons, so a predicted sector's
- * frequency shortlist is measured from where that sector actually is
- * rather than from the aircraft's current position - otherwise every
- * prediction in the same centre gets an identical frequency list.
- * Keyed "FAC/SECTOR|BAND" with a band-agnostic "FAC/SECTOR" fallback.
- */
-let centroids = null;
-
-function loadCentroids() {
-    if (centroids) return centroids;
-    centroids = new Map();
-    try {
-        const geo = JSON.parse(fs.readFileSync(SECTORS_PATH, 'utf8'));
-        const agg = new Map();
-        for (const f of geo.features) {
-            const { facility, sector, band } = f.properties;
-            let c;
-            try { c = turf.centroid(f).geometry.coordinates; } catch { continue; }
-            centroids.set(`${facility}/${sector}|${band}`, c);
-            const k = `${facility}/${sector}`;
-            if (!agg.has(k)) agg.set(k, []);
-            agg.get(k).push(c);
-        }
-        for (const [k, list] of agg) {
-            centroids.set(k, [
-                list.reduce((s, c) => s + c[0], 0) / list.length,
-                list.reduce((s, c) => s + c[1], 0) / list.length
-            ]);
-        }
-    } catch (e) {
-        console.warn(`[Handoff] No sector polygons for centroids (${e.code || e.message}); ` +
-                     `predicted frequencies will be measured from the aircraft.`);
-    }
-    return centroids;
-}
-
-/** Best-known position of a sector: band-specific centroid, else average. */
-function sectorCentroid(sectorKey, band) {
-    const c = loadCentroids();
-    return (band && c.get(`${sectorKey}|${band}`)) || c.get(sectorKey) || null;
 }
 
 export function graphAvailable() {
@@ -154,13 +110,13 @@ export function predictNextSector(sectorString, opts = {}) {
         // Attach the nearest same-stratum frequencies so the user has
         // something to tune before the handoff actually happens. Measure
         // from the predicted sector's own centroid where we have one.
-        const centroid = sectorCentroid(e.to, basis === 'all-altitudes' ? null : basis);
-        const fromLon = centroid ? centroid[0] : lon;
-        const fromLat = centroid ? centroid[1] : lat;
+        const geoBand = basis === 'all-altitudes' ? band : basis;
+        const centroid = getCentroid(facility, sector, geoBand);
         let frequencies = [];
-        if (fromLat != null && fromLon != null && band) {
+        if (band) {
             try {
-                frequencies = candidateFrequencies(facility, fromLat, fromLon, band, 2);
+                frequencies = candidateFrequenciesForSector(
+                    facility, sector, band, 2, { lat, lon });
             } catch { frequencies = []; }
         }
         return {
@@ -172,7 +128,9 @@ export function predictNextSector(sectorString, opts = {}) {
             probability: e.p,
             handoffToNewCenter: facility !== splitKey(from).facility,
             centroid: centroid ? { lat: centroid[1], lon: centroid[0] } : null,
-            frequencyBasis: centroid ? 'sector-centroid' : 'aircraft-position',
+            frequencyBasis: frequencies.some(f => f.insideSector)
+                ? 'inside-sector'
+                : (centroid ? 'sector-centroid' : 'aircraft-position'),
             frequencies
         };
     });

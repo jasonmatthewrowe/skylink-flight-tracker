@@ -8,7 +8,8 @@ import { parseSct2File } from './sct2Parser.js';
 import { startSwimConsumer, flightSectorCache, timestampCache } from './swimConsumer.js';
 import { getLiveAtcUrl } from './data/liveatcFeeds.js';
 import { getFaaFrequency, getTraconFrequency } from './data/faaFrequencies.js';
-import { candidateFrequencies } from './data/sectorFrequency.js';
+import { candidateFrequencies, candidateFrequenciesForSector } from './data/sectorFrequency.js';
+import * as sectorGeometry from './data/sectorGeometry.js';
 import { predictNextSector, graphAvailable, graphMeta } from './data/handoffGraph.js';
 
 function getChromePath() {
@@ -278,12 +279,22 @@ app.get('/api/track', async (req, res) => {
 
         let freqCandidates = [];
         if (!sectorFrequency && activeSubSector && targetFlight) {
-            const fac = (activeSubSector.match(/^([A-Z]{3})/) || [])[1];
-            if (fac && targetFlight.latitude != null) {
-                try {
-                    freqCandidates = candidateFrequencies(fac, targetFlight.latitude, targetFlight.longitude, band, 5);
-                } catch (e) { freqCandidates = []; }
-            }
+            // Prefer transmitters inside this sector's own polygon; fall back
+            // to nearest-to-aircraft when the sector was never observed.
+            const m = activeSubSector.match(/^([A-Z0-9]{3})\s+Sector\s+([A-Z0-9]+)$/i);
+            try {
+                if (m) {
+                    freqCandidates = candidateFrequenciesForSector(
+                        m[1].toUpperCase(), m[2].toUpperCase(), band, 5,
+                        { lat: targetFlight.latitude, lon: targetFlight.longitude });
+                } else {
+                    const fac = (activeSubSector.match(/^([A-Z]{3})/) || [])[1];
+                    if (fac && targetFlight.latitude != null) {
+                        freqCandidates = candidateFrequencies(
+                            fac, targetFlight.latitude, targetFlight.longitude, band, 5);
+                    }
+                }
+            } catch (e) { freqCandidates = []; }
         }
 
         // TOU-clean: hand the user a LiveATC search link for the frequency.
@@ -450,56 +461,26 @@ app.get('/api/data', (req, res) => {
 // Sector observatory: polygons derived from observed SWIM track positions.
 // ---------------------------------------------------------------------------
 
-let sectorGeo = null;          // full FeatureCollection, loaded once
-let sectorGeoError = null;
-const sectorIndex = new Map(); // "BAND" and "BAND|FACILITY" -> [features]
-
-function loadSectorGeo() {
-    if (sectorGeo || sectorGeoError) return;
-    try {
-        const raw = fs.readFileSync('./data/sectors.geojson', 'utf8');
-        sectorGeo = JSON.parse(raw);
-        for (const f of sectorGeo.features) {
-            const { band, facility } = f.properties;
-            for (const key of [band, `${band}|${facility}`]) {
-                if (!sectorIndex.has(key)) sectorIndex.set(key, []);
-                sectorIndex.get(key).push(f);
-            }
-        }
-        console.log(`[Sectors] Loaded ${sectorGeo.features.length} observed sector polygons`);
-    } catch (e) {
-        sectorGeoError = e;
-        console.warn(`[Sectors] No sector polygons (${e.code || e.message}). Run: node buildSectorMap.js`);
-    }
-}
-
 /**
  * GET /api/sectors?band=SUPER&facility=ZAU
  * Returns observed sector polygons. Band is required in practice because
  * sectors overlap vertically - without it the map is an unreadable pile.
  */
 app.get('/api/sectors', (req, res) => {
-    loadSectorGeo();
-    if (!sectorGeo) {
+    if (!sectorGeometry.available()) {
         return res.status(503).json({
-            error: 'Sector polygons not built yet. Run: node buildSectorMap.js',
-            detail: sectorGeoError?.message || null
+            error: 'Sector polygons not built yet. Run: node buildSectorMap.js'
         });
     }
 
     const band = (req.query.band || '').toUpperCase();
     const facility = (req.query.facility || '').toUpperCase();
     const VALID_BANDS = ['LOW', 'HIGH', 'SUPER'];
-
-    let features;
-    if (!band) {
-        features = sectorGeo.features;
-    } else if (!VALID_BANDS.includes(band)) {
+    if (band && !VALID_BANDS.includes(band)) {
         return res.status(400).json({ error: `band must be one of ${VALID_BANDS.join(', ')}` });
-    } else {
-        features = sectorIndex.get(facility ? `${band}|${facility}` : band) || [];
     }
 
+    const features = sectorGeometry.featuresFor(band, facility);
     res.json({
         type: 'FeatureCollection',
         meta: { band: band || 'ALL', facility: facility || 'ALL', count: features.length },
@@ -509,22 +490,12 @@ app.get('/api/sectors', (req, res) => {
 
 /** GET /api/sectors/meta - what the observatory actually covers. */
 app.get('/api/sectors/meta', (req, res) => {
-    loadSectorGeo();
-    const facilities = new Map();
-    if (sectorGeo) {
-        for (const f of sectorGeo.features) {
-            const { facility, sector, band } = f.properties;
-            if (!facilities.has(facility)) facilities.set(facility, { sectors: new Set(), bands: new Set() });
-            facilities.get(facility).sectors.add(sector);
-            facilities.get(facility).bands.add(band);
-        }
-    }
+    const s = sectorGeometry.summary();
     res.json({
-        polygons: sectorGeo ? sectorGeo.features.length : 0,
+        polygons: s.polygons,
+        error: s.error,
         handoffGraph: graphAvailable() ? graphMeta() : null,
-        facilities: [...facilities]
-            .map(([id, v]) => ({ id, sectors: v.sectors.size, bands: [...v.bands].sort() }))
-            .sort((a, b) => b.sectors - a.sectors)
+        facilities: s.facilities
     });
 });
 
