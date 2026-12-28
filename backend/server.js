@@ -516,6 +516,24 @@ app.get('/api/handoffs', (req, res) => {
 });
 
 const PORT = 3001;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
     console.log(`Backend listening on port ${PORT}`);
+});
+
+// Windows lets a second process bind a port that is already listening
+// (SO_REUSEADDR behaves differently from POSIX), so a duplicate collector can
+// run for a while looking healthy - still ingesting SWIM, but with the API
+// silently unreachable. Fail loudly instead: exit non-zero so collect.bat's
+// loop, or the scheduled task's restart policy, retries rather than leaving a
+// half-working instance behind.
+server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+        console.error(`[FATAL] Port ${PORT} is already in use - another collector is running.`);
+        console.error(`        Check: Get-ScheduledTask -TaskName 'SkyLink Collector'`);
+        console.error(`        A previous collector's node.exe can outlive its cmd.exe parent;`);
+        console.error(`        stop that process before starting a new one.`);
+    } else {
+        console.error(`[FATAL] Server error: ${err.code || ''} ${err.message}`);
+    }
+    process.exit(1);
 });

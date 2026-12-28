@@ -41,3 +41,6 @@ backend/data/_nasr/
 # backend/data/sectors.geojson
 # backend/data/handoffs.json
 backend/progress.log
+
+# Live validation output
+validation-report.json

@@ -12,15 +12,21 @@
     restarts itself on failure, and starts again at logon after a reboot.
 
     The task is built with the ScheduledTasks cmdlets rather than hand-written
-    task XML, so the schema is PowerShell's problem rather than ours. No
-    -Principal is passed: supplying one with an explicit UserId makes
-    Register-ScheduledTask return "Access is denied" (0x80070005) unless the
-    session is elevated. Omitting it registers the task for the current user,
-    which is what we want anyway.
+    task XML, so the schema is PowerShell's problem rather than ours.
 
-    Run once, from a normal PowerShell window. Needs no administrator rights,
-    but DOES need to run outside a sandboxed/automated shell - creating a
-    scheduled task is a system write that such shells block.
+    Two things here are load-bearing for registering WITHOUT administrator
+    rights, and both produce an opaque "Access is denied" (0x80070005) if got
+    wrong:
+
+      - The logon trigger is scoped to the current user. A bare
+        -AtLogOn means "when ANY user logs on", which is an administrative
+        act and is refused for a standard user.
+      - No -Principal is passed. Supplying one with an explicit UserId also
+        requires elevation. Omitting it registers for the current user, which
+        is what we want anyway.
+
+    Run once, from any normal PowerShell window. No administrator rights
+    needed.
 
 .PARAMETER TaskName
     Name to register. Default "SkyLink Collector".
@@ -64,8 +70,12 @@ Write-Host "  runs : $target"
 Write-Host "  in   : $repoRoot"
 Write-Host ""
 
-$action  = New-ScheduledTaskAction -Execute $target -WorkingDirectory $repoRoot
-$trigger = New-ScheduledTaskTrigger -AtLogOn
+$action = New-ScheduledTaskAction -Execute $target -WorkingDirectory $repoRoot
+
+# Scope the trigger to THIS user. A bare -AtLogOn registers "at any user's
+# logon", which a standard user may not do - it fails with "Access is denied".
+$me = "$env:USERDOMAIN\$env:USERNAME"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $me
 
 # StartWhenAvailable catches up a trigger missed while the machine was asleep.
 # The battery switches stop Windows pausing the collector on a laptop.
@@ -90,9 +100,11 @@ try {
     Write-Host ""
     Write-Host "Could not register the task: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host ""
-    Write-Host "'Access is denied' here usually means this shell cannot make system"
-    Write-Host "changes - sandboxed or automated shells block creating scheduled tasks."
-    Write-Host "Run this script from a normal PowerShell window instead."
+    Write-Host "'Access is denied' when registering a task usually means something"
+    Write-Host "in it requires administrator rights - most often a logon trigger that"
+    Write-Host "is not scoped to a single user, or an explicit principal. If you have"
+    Write-Host "edited this script, check those first; otherwise try an elevated"
+    Write-Host "PowerShell window."
     exit 1
 }
 
