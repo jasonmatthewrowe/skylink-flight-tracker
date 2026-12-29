@@ -433,9 +433,17 @@ if you want a process-level restart as well.
   the Solace client jar). The image copies Temurin 21, which the jar is verified
   to run on; `.dockerignore` excludes the JRE bundled for Windows development.
 - The jar's own log4j config appends to a rolling `./log/messages.log`, which is
-  unwritable in the container and 100 MB x 10 files where it is writable. Its
-  logging is redirected to stderr (`backend/data/log4j2-stderr.xml`) — stderr
-  specifically, since stdout carries the SFDPS XML.
+  unwritable in the container and 100 MB x 10 files where it is writable. It is
+  replaced by `backend/data/log4j2-swim.xml`, which splits the two streams.
+  **The split is load-bearing, not cosmetic.** The jar's `StdoutOutput` is named
+  for where it ends up, not how it gets there: it never touches `System.out`,
+  it calls `logger.info()` on a logger named `stdout`. Every SFDPS message is
+  therefore a log record, and the logging config decides whether the feed
+  exists. That logger is routed to `SYSTEM_OUT` with a bare `%msg%n` — bare
+  because `swimConsumer.js` parses the stream as raw XML, and a timestamp would
+  corrupt every message collection. Diagnostics go to stderr at `warn`.
+  A config that sends everything to stderr at `warn`, as this one briefly did,
+  connects and authenticates perfectly and silently discards the entire feed.
 - **Run one collector, not two.** An SCDS subscription has a single queue, and
   the Windows scheduled task and the container both consume it with the same
   credentials. Depending on whether the queue is exclusive, the second consumer

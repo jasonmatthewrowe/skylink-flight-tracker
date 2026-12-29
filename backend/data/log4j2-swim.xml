@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  log4j2 configuration for the bundled Solace/JMS consumer jar.
+
+  Two streams, and the split matters more than it looks.
+
+  The jar's StdoutOutput is named for where it ends up, not how it gets there:
+  it does not write to System.out, it calls logger.info() on a logger named
+  "stdout". Each SFDPS message is therefore a log record, and the logging
+  config decides whether the feed exists at all. It is routed here to
+  SYSTEM_OUT with a bare %msg%n, because swimConsumer.js parses that stream as
+  raw XML and a timestamp or level prefix would corrupt every message
+  collection.
+
+  Everything else - Solace channel lifecycle, consumer errors - is diagnostics,
+  and goes to stderr at warn, where swimConsumer.js reads it for connection
+  state. Never to stdout, which would corrupt the feed.
+
+  The jar's own config appends to a rolling ./log/messages.log instead. That is
+  wrong for this process twice over: the working directory is the read-only app
+  directory in a container, so every start printed a wall of "Permission
+  denied" plus a plugin-creation stack trace, once per reconnect; and where it
+  can write, the policy is 100 MB x 10 files, so a long-running collector would
+  quietly park a gigabyte of duplicate diagnostics on the data share.
+-->
+<Configuration status="WARN">
+  <Appenders>
+    <!-- The feed itself. Bare: this is parsed, not read. -->
+    <Console name="feed" target="SYSTEM_OUT">
+      <PatternLayout pattern="%msg%n"/>
+    </Console>
+    <Console name="stderr" target="SYSTEM_ERR">
+      <PatternLayout pattern="%d{ISO8601} %-5level %logger{1} - %msg%n"/>
+    </Console>
+  </Appenders>
+  <Loggers>
+    <!-- additivity=false keeps the messages off the root logger, and so off
+         stderr: they are the payload, not diagnostics. -->
+    <Logger name="stdout" level="info" additivity="false">
+      <AppenderRef ref="feed"/>
+    </Logger>
+    <Root level="warn">
+      <AppenderRef ref="stderr"/>
+    </Root>
+  </Loggers>
+</Configuration>

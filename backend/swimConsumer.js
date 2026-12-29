@@ -381,7 +381,7 @@ export function startSwimConsumer() {
     // Absolute, so the child does not depend on the parent's working directory.
     const here = path.dirname(fileURLToPath(import.meta.url));
     const jarPath = path.join(here, 'lib', 'jumpstart-jar-with-dependencies.jar');
-    const log4jPath = path.join(here, 'data', 'log4j2-stderr.xml');
+    const log4jPath = path.join(here, 'data', 'log4j2-swim.xml');
 
     const args = [
         // The jar's bundled log4j config appends to a rolling ./log/messages.log,
