@@ -145,10 +145,12 @@ instead of retrying.
 - `backend/data/ZKC.sct2` is referenced by `server.js` but absent, and
   `ZLA.sct2` is empty, so sct2 sub-sector geometry is effectively unused.
 - **The observatory spans 4.2 continuous days** — 2026-12-23 23:32 to
-  2026-12-28 03:54 UTC, 5,566,927 observations and 67,052 handoffs across 843
-  sectors, read from the committed `handoffs.json`. The first collection run
-  was a single 3.8 h afternoon, and the round-the-clock coverage gap that
-  created is largely closed: evenings and overnight are now in the graph.
+  2026-12-28 03:54 UTC, 5,566,927 observations and 68,354 observed handoffs
+  across 843 sectors, read from the committed `handoffs.json`. The graph keeps
+  67,052 of those, on the 4,940 edges that survive pruning out of 9,584 raw -
+  the startup log prints the observed figure, so the two differ by design.
+  The first collection run was a single 3.8 h afternoon, and the
+  round-the-clock coverage gap that created is largely closed: evenings and overnight are now in the graph.
   Sectors still combine off-peak, so one that only ever exists at 04:00 UTC may
   still be missing until a rebuild catches it.
 - **Next-sector prediction was ~33% top-1, ~62% top-3** for centre sectors,
