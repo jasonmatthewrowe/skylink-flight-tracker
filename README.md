@@ -121,7 +121,9 @@ instead of retrying.
 
   `VATSpy.dat` dropped its `[ATC]` section upstream, so the hand-written table
   in `backend/data/faaFrequencies.js` (~17% of sectors) is now superseded by the
-  NASR tables.
+  NASR tables. The VATSpy fetch and parser were removed with it: they could only
+  ever produce an empty map, and the lookup now runs the curated table first and
+  the ranked NASR candidates behind it.
 
   Both tables are committed, so a fresh clone works offline, and in the
   container they are refreshed on the FAA's own 28-day cycle — see
@@ -433,9 +435,9 @@ if you want a process-level restart as well.
   running on Windows. In a container the restart policy replaces it, and the
   orphaned-process problem goes away because stopping a container kills the
   whole process group.
-- The container needs outbound HTTPS to `raw.githubusercontent.com` for the
-  VATSpy download at startup, but it is not a hard dependency: the failure is
-  caught and logged, and everything else still serves.
+- Startup makes no network calls at all. The one it used to make - a 932 KB
+  `VATSpy.dat` download for frequencies - was removed once upstream dropped the
+  `[ATC]` section it parsed. `/api/track` still calls flightradar24 per request.
 - The 60-day SWIM inactivity timeout stops mattering once this runs 24/7.
 
 ## API

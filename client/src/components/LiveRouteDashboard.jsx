@@ -169,21 +169,6 @@ export default function LiveRouteDashboard({ data, sectorHistory, countdown, fet
               </div>
             )}
 
-            {/* Fallback frequencies while awaiting SWIM */}
-            {!atc.activeSubSector && !atc.traconInfo && atc.fallbackFrequencies && (
-              <div style={{ background: 'rgba(0,0,0,0.3)', padding: '12px', borderRadius: '4px', marginTop: '8px' }}>
-                <p style={{ margin: '0 0 8px 0', fontSize: '0.85rem', color: '#fbbf24', fontWeight: 'bold' }}>⚠️ Waiting for FAA assignment sync...</p>
-                <p style={{ margin: '0 0 8px 0', fontSize: '0.8rem', color: '#ccc' }}>Cross-reference these known sub-sector frequencies:</p>
-                <ul style={{ margin: 0, padding: 0, listStyle: 'none', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
-                  {atc.fallbackFrequencies.slice(0, 10).map((f, i) => (
-                    <li key={i} style={{ fontSize: '0.8rem', border: '1px solid rgba(255,255,255,0.1)', padding: '3px 8px', borderRadius: '3px' }}>
-                      {f.name}: <strong>{f.freq}</strong>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
             {/* Scraped feeds */}
             {atc.feeds && atc.feeds.length > 0 && (
               <div style={{ marginTop: '16px' }}>

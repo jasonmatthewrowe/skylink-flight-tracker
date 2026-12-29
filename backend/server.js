@@ -27,57 +27,6 @@ app.use(express.json());
 // Start live FAA ingestion
 startSwimConsumer();
 
-// Load Real-World Center Frequencies (VATSpy)
-const centerFrequenciesMap = new Map();
-const sectorFrequencyMap = new Map(); // key: "ZDV_28" -> { name, freq }
-import('https').then(https => {
-    const req = https.get('https://raw.githubusercontent.com/vatsimnetwork/vatspy-data-project/master/VATSpy.dat', (res) => {
-        if (res.statusCode !== 200) {
-            console.error(`[VATSpy] Download failed: HTTP ${res.statusCode} - sector frequencies unavailable`);
-            res.resume();
-            return;
-        }
-        let data = '';
-        res.on('data', chunk => data += chunk);
-        res.on('end', () => {
-            let parsingATC = false;
-            for (const line of data.split(/\r?\n/)) {
-                if (line.startsWith('[ATC]')) { parsingATC = true; continue; }
-                if (line.startsWith('[')) { parsingATC = false; continue; }
-                if (parsingATC && line.trim()) {
-                    const parts = line.split('|');
-                    // Format: ZAU_14_CTR|124.320|ZAU|14
-                    if (parts.length >= 4 && parts[0].includes('_CTR')) {
-                        const rootIcao = 'K' + parts[2]; // ZAU -> KZAU
-                        const centerCode = parts[2];     // ZAU
-                        const sectorNum = parts[3];      // 14
-                        const freq = parts[1];
-                        const name = parts[0];
-                        
-                        if (!centerFrequenciesMap.has(rootIcao)) centerFrequenciesMap.set(rootIcao, []);
-                        centerFrequenciesMap.get(rootIcao).push({ name, freq, sector: sectorNum });
-
-                        // Sector-level lookup: "ZAU_14" -> { name, freq }
-                        sectorFrequencyMap.set(`${centerCode}_${sectorNum}`, { name, freq });
-                    }
-                }
-            }
-            if (sectorFrequencyMap.size === 0) {
-                // VATSpy.dat dropped its [ATC] section upstream; the file now only
-                // carries [Airports] [Countries] [FIRs] [IDL] [UIRs]. Sector
-                // frequencies fall back to data/faaFrequencies.js, which is partial.
-                console.warn('[VATSpy] No [ATC] section in VATSpy.dat - upstream format changed.');
-                console.warn('[VATSpy] Sector frequencies now come only from data/faaFrequencies.js (partial coverage).');
-            } else {
-                console.log(`[VATSpy] Loaded ${sectorFrequencyMap.size} sector frequencies across ${centerFrequenciesMap.size} centers`);
-            }
-        });
-    });
-    req.on('error', (e) => {
-        console.error(`[VATSpy] Download error: ${e.message} - sector frequencies unavailable`);
-    });
-});
-
 // Load Inner Subsectors (ZKC Mock for MVP)
 const subSectorsMap = new Map();
 try {
@@ -272,17 +221,16 @@ app.get('/api/track', async (req, res) => {
             currentArtcc ? currentArtcc.properties.id : null
         );
 
-        // Frequency lookup: FAA hardcoded table first, VATSpy as fallback
+        // Frequency lookup: the curated FAA table for an exact sector match,
+        // then the ranked NASR candidates below. A second-tier lookup against
+        // VATSpy.dat used to sit between them; upstream dropped that file's
+        // [ATC] section, so it matched nothing and the 932 KB it downloaded at
+        // every startup bought a permanently empty map. That download was this
+        // server's only fetch at boot, so startup no longer touches the network
+        // at all; /api/track still calls flightradar24 per request.
         let sectorFrequency = null;
         if (activeSubSector) {
             sectorFrequency = getFaaFrequency(activeSubSector);
-            if (!sectorFrequency) {
-                const sfMatch = activeSubSector.match(/^([A-Z]{3})\s+Sector\s+(\d+)/i);
-                if (sfMatch) {
-                    const sfKey = `${sfMatch[1].toUpperCase()}_${sfMatch[2]}`;
-                    sectorFrequency = sectorFrequencyMap.get(sfKey) || null;
-                }
-            }
         }
 
         // NASR has no sector->frequency mapping, so when the curated table
@@ -343,7 +291,6 @@ app.get('/api/track', async (req, res) => {
                 freqCandidates,
                 traconInfo,
                 matchedLiveAtcUrl,
-                fallbackFrequencies: currentArtcc && !activeSubSector ? centerFrequenciesMap.get(currentArtcc.properties.id) : null,
                 suggestedLiveAtcSearch: suggestedLink,
                 originSearch: origin ? `https://www.liveatc.net/search/?icao=${origin}` : null,
                 destinationSearch: destination ? `https://www.liveatc.net/search/?icao=${destination}` : null,
