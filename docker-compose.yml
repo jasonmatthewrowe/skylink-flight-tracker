@@ -62,7 +62,7 @@ services:
       # data. The tables are also checked at boot and refreshed if they predate
       # the current cycle, so a container restarted weekly still keeps up.
       # 0 disables the refresh and serves whatever is on the volume.
-      NASR_REFRESH_INTERVAL_HOURS: "${NASR_REFRESH_INTERVAL_HOURS:-672}"
+      NASR_REFRESH_INTERVAL_HOURS: "${NASR_REFRESH_INTERVAL_HOURS:-24}"
 
       # --- feed supervision ---
       # Reconnect backoff, in seconds, for ordinary drops. Doubles with jitter

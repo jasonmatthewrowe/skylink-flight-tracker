@@ -86,12 +86,26 @@ const VACUUM_AFTER_DELETES = num(process.env.VACUUM_AFTER_DELETES, 2_000_000);
  */
 const MIN_POLYGON_RATIO = num(process.env.REBUILD_MIN_POLYGON_RATIO, 0.5);
 /**
- * How often to rebuild the NASR frequency tables. Defaults to one 28-day cycle,
- * because that is exactly how often the source data changes - a shorter period
- * just re-downloads the same cycle. 0 disables the refresh, leaving whatever is
- * on the volume (which a fresh container seeds from the committed snapshots).
+ * How often to CHECK whether the NASR frequency tables are behind the current
+ * cycle. Defaults to daily, and a check is two sidecar reads: it downloads
+ * nothing unless the recorded cycle is actually older than the current one.
+ *
+ * It used to be a 28-day period that unconditionally re-downloaded both tables,
+ * matching how often the source data changes. The length was right and the
+ * anchor was wrong: the timer counts from container start, not from the FAA's
+ * cycle boundary, so the two drift apart by however far into a cycle the
+ * container happened to start. A container started on 2026-12-29 would not have
+ * refreshed until 2027-01-26, five days after the 2027-01-21 cycle went live.
+ * Only a restart closed that window, which made correctness depend on operator
+ * habit.
+ *
+ * Checking often and refreshing on staleness inverts that: the work is driven
+ * by the cycle, not the clock, so a new cycle is picked up within a day of
+ * publication however long the container has been up, and an unchanged cycle
+ * costs two file reads a day. 0 disables the refresh, leaving whatever is on the
+ * volume (which a fresh container seeds from the committed snapshots).
  */
-const NASR_REFRESH_HRS = num(process.env.NASR_REFRESH_INTERVAL_HOURS, 28 * 24);
+const NASR_REFRESH_HRS = num(process.env.NASR_REFRESH_INTERVAL_HOURS, 24);
 /**
  * Reject a rebuilt frequency table that has fallen below this share of the rows
  * currently being served. A truncated download, a cycle directory the FAA has
@@ -102,10 +116,11 @@ const NASR_REFRESH_HRS = num(process.env.NASR_REFRESH_INTERVAL_HOURS, 28 * 24);
  */
 const MIN_FREQ_ROW_RATIO = num(process.env.NASR_MIN_ROW_RATIO, 0.5);
 /**
- * A 28-day timer never fires in a container that is restarted weekly, so the
- * tables are also checked at boot against the current cycle and refreshed once,
- * after this delay, if they predate it. The delay keeps the download off the
- * startup path, where SWIM is connecting and the first aggregates are landing.
+ * The first periodic check is a day away, so the tables are also checked at
+ * boot against the current cycle and refreshed once, after this delay, if they
+ * predate it - the normal state of a container built from the committed
+ * snapshots. The delay keeps the download off the startup path, where SWIM is
+ * connecting and the first aggregates are landing.
  */
 const NASR_BOOT_CHECK_DELAY_MS = 5 * 60_000;
 
@@ -306,8 +321,11 @@ function inspectStaged(mapPath, graphPath) {
  *
  * @param {object}  [opts]
  * @param {boolean} [opts.force]  refresh even if the tables are current for the
- *                                cycle; the scheduled run passes this, the boot
- *                                check does not.
+ *                                cycle. Neither the scheduled check nor the boot
+ *                                check passes it - both exist to act on
+ *                                staleness. It is for /api/rebuild?force=true,
+ *                                where an operator is asking for the download
+ *                                regardless.
  * @param {string}  [opts.cycle]  pin a cycle instead of deriving today's.
  */
 export async function refreshFrequencyTables({ force = false, cycle } = {}) {
@@ -318,10 +336,11 @@ export async function refreshFrequencyTables({ force = false, cycle } = {}) {
     const live = frequencyTables();
 
     // Nothing to do when every table on the volume was already built for this
-    // cycle *and* is actually serving rows - a table that is current by mtime
+    // cycle *and* is actually serving rows - a table that is current by cycle
     // but parses to nothing is damaged, and refreshing is how it gets repaired.
-    // Only the boot check relies on this; the scheduled run forces, since its
-    // timer is the schedule and a skip there would silently halve the cadence.
+    // This skip is what makes a daily check affordable: both the scheduled and
+    // the boot check rely on it, and on all but one day of a 28-day cycle the
+    // whole job is two sidecar reads and this return.
     const empty = FREQUENCY_TABLES.filter(t => !(live[t.key]?.rows > 0));
     if (!force && !staleTables(CYCLE).length && !empty.length) {
         return { ok: true, skipped: `tables already current for cycle ${CYCLE}` };
@@ -522,15 +541,18 @@ export function startMaintenance() {
     }
 
     if (NASR_REFRESH_HRS > 0) {
+        // No force: the check is cheap and the download is not, so each tick
+        // refreshes only what the sidecars show to be behind the current cycle.
         timers.push(scheduleEvery(NASR_REFRESH_HRS * 3600_000,
-                                  () => { refreshFrequencyTables({ force: true }); }));
-        console.log(`[Maintenance] NASR frequency refresh every ${NASR_REFRESH_HRS} h`);
+                                  () => { refreshFrequencyTables(); }));
+        console.log(`[Maintenance] NASR cycle check every ${NASR_REFRESH_HRS} h ` +
+                    `(downloads only when a table is behind the cycle)`);
 
-        // A 28-day interval fires only in a container that stays up for 28 days,
-        // so also catch up at boot when the tables predate the current cycle -
-        // which is the normal state of a container built from the committed
-        // snapshots. Delayed, not immediate: startup is busy enough, and the
-        // tables being one cycle old for five more minutes costs nothing.
+        // The first tick is NASR_REFRESH_HRS away, so also catch up at boot when
+        // the tables predate the current cycle - which is the normal state of a
+        // container built from the committed snapshots. Delayed, not immediate:
+        // startup is busy enough, and the tables being one cycle old for five
+        // more minutes costs nothing.
         const cycle = currentNasrCycle();
         const stale = staleTables(cycle);
         if (stale.length) {

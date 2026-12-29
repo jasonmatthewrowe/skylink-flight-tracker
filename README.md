@@ -351,11 +351,22 @@ schedule would appear to work while refreshing nothing — the bug that moved
 in preference to the baked one and falls back to the baked one, so a bare clone
 with no volume still serves frequencies.
 
-Because a 28-day timer never fires in a container that is restarted weekly, the
-tables are also checked at boot and refreshed once (five minutes in, to keep the
-download off the startup path) if they predate the current cycle. Set
-`NASR_REFRESH_INTERVAL_HOURS=0` to disable the refresh entirely and serve
-whatever is on the volume.
+The refresh is driven by the cycle, not by the clock. Every
+`NASR_REFRESH_INTERVAL_HOURS` (default 24) the container compares each table's
+recorded cycle against today's and downloads **only** what is behind, so on all
+but one day of a 28-day cycle the whole job is two small file reads. The tables
+are also checked at boot and refreshed once, five minutes in, to keep the
+download off the startup path.
+
+A 28-day period looks like the obvious choice, since that is exactly how often
+the source changes, and it was the original setting. The length was right and
+the anchor was wrong: the timer counts from container start, not from the FAA's
+cycle boundary, so the two drift apart by however far into a cycle the container
+started. A container started on 2026-12-29 would not have refreshed until
+2027-01-26, five days after the 2027-01-21 cycle went live, and only a restart
+would have closed that window — which made staying current depend on operator
+habit. Set `NASR_REFRESH_INTERVAL_HOURS=0` to disable the check entirely and
+serve whatever is on the volume.
 
 Which cycle a table holds is recorded in a `.cycle` file beside it, written by
 the builder and seeded with the table. The tables are bare JSON arrays with
