@@ -128,3 +128,10 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          # buildx attaches a provenance attestation by default, which makes
+          # even this single-platform build publish an OCI image index: the
+          # linux/amd64 image plus an unknown/unknown attestation entry.
+          # Unraid's update check cannot resolve a digest from that and shows
+          # the container as "not available" rather than offering Force Update.
+          # Nothing here consumes the attestation, so publish a plain manifest.
+          provenance: false
