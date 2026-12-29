@@ -158,6 +158,24 @@ const BLOCKED_MAX_MS   = envNum('SWIM_BLOCKED_RETRY_MAX_MINUTES', 30) * 60_000;
 const STALL_MS         = envNum('SWIM_STALL_MINUTES', 15) * 60_000;
 
 /**
+ * Echo every line the Java consumer writes to stderr, instead of only the ones
+ * that look like failures.
+ *
+ * The filter at the end of the stderr handler admits SEVERE/ERROR/Exception and
+ * little else, which is right for steady running - it exists because a failed
+ * connect otherwise repeated the same twenty JNDI stack frames on every retry.
+ * But the Solace client reports queue binding and flow activation at INFO, and
+ * a flow that binds as an inactive standby - the state a second consumer lands
+ * in on an exclusive queue - is not an error. So a consumer that connects and
+ * is then handed nothing looks identical in the log to one that is working,
+ * and the line that would say which is dropped before it is printed.
+ *
+ * Off by default, because on it is verbose. Turn it on to diagnose a feed that
+ * connects and stays silent, and read the flow state directly.
+ */
+const LOG_RAW = /^(1|true|yes|on)$/i.test(process.env.SWIM_LOG_RAW || '');
+
+/**
  * Observable state of the feed, surfaced by /api/health. Without this a
  * container stuck in a retry loop looks identical to one that is merely idle.
  */
@@ -257,7 +275,8 @@ export function swimStatus() {
             retryMinSeconds: RETRY_MIN_MS / 1000,
             retryMaxSeconds: RETRY_MAX_MS / 1000,
             blockedRetryMaxMinutes: BLOCKED_MAX_MS / 60_000,
-            stallMinutes: STALL_MS / 60_000
+            stallMinutes: STALL_MS / 60_000,
+            logRaw: LOG_RAW
         }
     };
 }
@@ -547,6 +566,17 @@ export function startSwimConsumer() {
 
     child.stderr.on('data', (data) => {
         const errStr = data.toString();
+
+        // Echoed before anything else and without returning: the branches below
+        // each consume the chunk they match, and a chunk carrying 'Connected to
+        // host' can carry the flow lines after it too. Filtering at all defeats
+        // the purpose of asking for the raw stream, so this takes it whole,
+        // stack frames included, and leaves the state tracking untouched.
+        if (LOG_RAW) {
+            for (const line of errStr.split(/\r?\n/)) {
+                if (line.trim()) console.error(`[SWIM:raw] ${line}`);
+            }
+        }
 
         if (errStr.includes('Connected to host')) {
             console.log('Connected to FAA SWIM TIBCO Broker successfully!');

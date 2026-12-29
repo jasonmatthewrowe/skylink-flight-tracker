@@ -78,6 +78,8 @@ services:
       # long. SFDPS runs around the clock, so silence means a wedged socket.
       # 0 disables the watchdog.
       SWIM_STALL_MINUTES: "${SWIM_STALL_MINUTES:-15}"
+      # 1 echoes the Java client's whole stderr; see README. Off by default.
+      SWIM_LOG_RAW: "${SWIM_LOG_RAW:-}"
 
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3001/api/health > /dev/null || exit 1"]

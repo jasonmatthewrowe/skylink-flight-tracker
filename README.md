@@ -386,6 +386,14 @@ every failure has to be survivable without someone noticing it:
   stop. `SWIM_STALL_MINUTES` (15, `0` disables) kills and respawns a child that
   is connected but silent. SFDPS carries US-wide traffic around the clock, so
   real silence is a wedge, not a lull.
+- **Can show its working.** `SWIM_LOG_RAW=1` echoes every line the Java client
+  writes to stderr, prefixed `[SWIM:raw]`. By default only lines that look like
+  failures are printed, which keeps a retry loop from repeating the same JNDI
+  stack frames forever - but the Solace client reports queue binding and flow
+  activation at INFO, and a flow that binds as an inactive standby, the state a
+  second consumer lands in on an exclusive queue, is not a failure. So a
+  consumer that connects and is handed nothing logs exactly like one that is
+  working. Turn this on to tell those apart, and off again afterwards.
 
 ### Health
 

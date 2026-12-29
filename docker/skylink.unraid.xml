@@ -102,6 +102,10 @@
           Description="Restart the SWIM consumer if it is connected but has delivered nothing for this many minutes. SFDPS carries traffic around the clock, so silence means a wedged socket rather than a quiet period. 0 disables the watchdog."
           Type="Variable" Display="advanced" Required="false" Mask="false">15</Config>
 
+  <Config Name="Raw Consumer Log" Target="SWIM_LOG_RAW" Default="" Mode=""
+          Description="Echo every line the Java SWIM client writes, prefixed [SWIM:raw]. Off by default: only failures are logged. Set to 1 when the feed connects but delivers nothing - the client reports queue binding and flow activation at INFO, and a consumer bound as an inactive standby on an exclusive queue is not an error, so it otherwise looks identical to a working one. Verbose; turn it off once diagnosed."
+          Type="Variable" Display="advanced" Required="false" Mask="false"/>
+
   <Config Name="Blocked Retry Max Minutes" Target="SWIM_BLOCKED_RETRY_MAX_MINUTES" Default="30" Mode=""
           Description="Longest gap between reconnect attempts once the broker has named a cause (rejected credentials, a disabled queue, or a queue that lives on a different broker). Those are fixed in the FAA portal, and the container keeps retrying on this interval so it recovers by itself once they are, instead of needing a restart."
           Type="Variable" Display="advanced" Required="false" Mask="false">30</Config>
