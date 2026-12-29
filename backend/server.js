@@ -525,6 +525,9 @@ app.get('/api/health', (req, res) => {
         status = 'degraded';
         reason = swim.blockedBy ? `feed blocked: ${swim.blockedBy}`
                : swim.phase === 'no-java' ? 'no Java runtime for the SWIM consumer'
+               : feedAgeMs == null && swim.stdoutBytes > 0
+                                   ? `receiving data but nothing this parser recognises `
+                                     + `(${Math.round(swim.stdoutBytes / 1024)} KB read, phase ${swim.phase})`
                : feedAgeMs == null ? `no message yet (phase ${swim.phase})`
                : `last message ${Math.round(feedAgeMs / 1000)}s ago (phase ${swim.phase})`;
     }

@@ -386,8 +386,19 @@ every failure has to be survivable without someone noticing it:
   stop. `SWIM_STALL_MINUTES` (15, `0` disables) kills and respawns a child that
   is connected but silent. SFDPS carries US-wide traffic around the clock, so
   real silence is a wedge, not a lull.
+- **Says whether data is arriving at all.** `lastMessageAt` is stamped only
+  once a position has been extracted, so a queue delivering something this
+  parser does not recognise - a different SWIM product, a changed envelope -
+  used to read exactly like a queue delivering nothing. Raw stdout bytes are
+  now counted before any parsing and reported as `swim.stdoutBytes`, and
+  `/api/health` distinguishes the two: *no message yet* against *receiving data
+  but nothing this parser recognises*. The second is a bug here; the first is
+  upstream.
 - **Can show its working.** `SWIM_LOG_RAW=1` echoes every line the Java client
-  writes to stderr, prefixed `[SWIM:raw]`. By default only lines that look like
+  writes to stderr, prefixed `[SWIM:raw]`, and a bounded sample of stdout -
+  the feed's actual XML - prefixed `[SWIM:stdout]`. The sample is
+  `SWIM_LOG_SAMPLE_BYTES` (4000) once per consumer start, because that stream
+  runs at megabytes a minute. By default only lines that look like
   failures are printed, which keeps a retry loop from repeating the same JNDI
   stack frames forever - but the Solace client reports queue binding and flow
   activation at INFO, and a flow that binds as an inactive standby, the state a

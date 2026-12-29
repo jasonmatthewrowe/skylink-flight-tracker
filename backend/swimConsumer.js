@@ -175,6 +175,9 @@ const STALL_MS         = envNum('SWIM_STALL_MINUTES', 15) * 60_000;
  */
 const LOG_RAW = /^(1|true|yes|on)$/i.test(process.env.SWIM_LOG_RAW || '');
 
+/** How much of stdout to sample with SWIM_LOG_RAW, once per consumer start. */
+const STDOUT_SAMPLE_BYTES = envNum('SWIM_LOG_SAMPLE_BYTES', 4000);
+
 /**
  * Observable state of the feed, surfaced by /api/health. Without this a
  * container stuck in a retry loop looks identical to one that is merely idle.
@@ -185,6 +188,16 @@ export const swimState = {
     phase: 'stopped',
     connectedAt: null,
     lastMessageAt: null,
+    /**
+     * Bytes seen on the consumer's stdout, and when. Counted before any
+     * parsing, so they answer a question lastMessageAt cannot: whether the
+     * feed is delivering at all. lastMessageAt is stamped only once a position
+     * has been extracted, so a queue sending something this parser does not
+     * recognise reads exactly like a queue sending nothing - which sent a whole
+     * evening's diagnosis after the FAA rather than the parser.
+     */
+    stdoutBytes: 0,
+    lastStdoutAt: null,
     lastExitAt: null,
     lastExitCode: null,
     /** The diagnosed cause, if the broker named one: auth-401, 503, not-found. */
@@ -392,6 +405,8 @@ export function startSwimConsumer() {
     const child = spawn(javaExe, args, { cwd: process.cwd() });
     swimChild = child;
     swimState.starts++;
+    swimState.stdoutBytes = 0;      // these describe the running child, not a past one
+    swimState.lastStdoutAt = null;
 
     child.on('error', (err) => {
         swimState.lastError = { name: 'spawn-failed', at: Date.now(), detail: err.message };
@@ -399,9 +414,33 @@ export function startSwimConsumer() {
     });
 
     let xmlBuffer = '';
+    let sampled = 0;
 
     child.stdout.on('data', (data) => {
-        xmlBuffer += data.toString();
+        const chunk = data.toString();
+        swimState.stdoutBytes += chunk.length;
+        swimState.lastStdoutAt = Date.now();
+
+        // With SWIM_LOG_RAW, a bounded sample of what the feed is actually
+        // sending. stdout carries the SFDPS XML, and nothing else ever shows
+        // it: a message the parser below does not recognise is dropped without
+        // a trace, and /api/health then reports 'no message yet' - the same
+        // thing it reports when the queue is empty. Those two look identical
+        // from outside and are not the same problem at all.
+        //
+        // Hard-capped, because this stream runs at megabytes a minute.
+        if (LOG_RAW && sampled < STDOUT_SAMPLE_BYTES) {
+            const take = chunk.slice(0, STDOUT_SAMPLE_BYTES - sampled);
+            sampled += take.length;
+            for (const line of take.split(/\r?\n/)) {
+                if (line.trim()) console.error(`[SWIM:stdout] ${line}`);
+            }
+            if (sampled >= STDOUT_SAMPLE_BYTES) {
+                console.error(`[SWIM:stdout] (sample complete: ${sampled} bytes; no more will be logged)`);
+            }
+        }
+
+        xmlBuffer += chunk;
         
         let match;
         const regex = /<\/[^>]*?MessageCollection>/i;

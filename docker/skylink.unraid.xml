@@ -103,7 +103,7 @@
           Type="Variable" Display="advanced" Required="false" Mask="false">15</Config>
 
   <Config Name="Raw Consumer Log" Target="SWIM_LOG_RAW" Default="" Mode=""
-          Description="Echo every line the Java SWIM client writes, prefixed [SWIM:raw]. Off by default: only failures are logged. Set to 1 when the feed connects but delivers nothing - the client reports queue binding and flow activation at INFO, and a consumer bound as an inactive standby on an exclusive queue is not an error, so it otherwise looks identical to a working one. Verbose; turn it off once diagnosed."
+          Description="Echo every line the Java SWIM client writes, prefixed [SWIM:raw]. Off by default: only failures are logged. Set to 1 when the feed connects but delivers nothing - the client reports queue binding and flow activation at INFO, and a consumer bound as an inactive standby on an exclusive queue is not an error, so it otherwise looks identical to a working one. Also logs a bounded sample of the feed's own XML, prefixed [SWIM:stdout], which is what to read when health says it is receiving data but recognising none of it. Verbose; turn it off once diagnosed."
           Type="Variable" Display="advanced" Required="false" Mask="false"/>
 
   <Config Name="Blocked Retry Max Minutes" Target="SWIM_BLOCKED_RETRY_MAX_MINUTES" Default="30" Mode=""
