@@ -76,8 +76,16 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 # by maintenance.js, which cannot write to /app/data (root-owned, while the
 # process runs as PUID/PGID). The image copy stays put as the fallback
 # sectorFrequency.js reads when the volume has neither.
+#
+# Each table's `.cycle` sidecar is seeded with it. Without it the refresh would
+# have to infer the cycle from the file's mtime, which is when the image was
+# built rather than what the table holds - so an image built after a cycle flip,
+# from committed tables belonging to the previous cycle, would read as current
+# and stay a cycle behind until the 28-day timer came round.
 RUN mkdir -p /seed /data \
-    && for f in sectors.geojson handoffs.json artccFrequencies.json terminalFrequencies.json; do \
+    && for f in sectors.geojson handoffs.json \
+                artccFrequencies.json artccFrequencies.json.cycle \
+                terminalFrequencies.json terminalFrequencies.json.cycle; do \
            [ -f "data/$f" ] && cp -a "data/$f" /seed/ || true; \
        done \
     && java -version \

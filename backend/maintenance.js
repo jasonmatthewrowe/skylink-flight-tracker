@@ -340,9 +340,10 @@ export async function refreshFrequencyTables({ force = false, cycle } = {}) {
             const staged = `${target}.new`;
             // A builder that stages internally writes `${staged}.new` on its way
             // to `staged`, so clear that too rather than leave it on the volume
-            // after a crash mid-write.
+            // after a crash mid-write. `${staged}.cycle` is the sidecar naming
+            // the cycle the staged table was built from.
             const discard = () => {
-                for (const f of [staged, `${staged}.new`]) {
+                for (const f of [staged, `${staged}.new`, `${staged}.cycle`, `${staged}.new.cycle`]) {
                     try { fs.rmSync(f, { force: true }); } catch { /* nothing to remove */ }
                 }
             };
@@ -361,7 +362,19 @@ export async function refreshFrequencyTables({ force = false, cycle } = {}) {
                 }
 
                 fs.renameSync(staged, target);
-                results[key] = { ok: true, rows: check.rows, was: live[key]?.rows ?? 0 };
+                // The sidecar follows the table it describes. Renamed second, so
+                // a crash between the two leaves the cycle of the *older* table
+                // recorded against the new one - which only ever causes one extra
+                // refresh, where the reverse would suppress a needed one.
+                try {
+                    fs.renameSync(`${staged}.cycle`, `${target}.cycle`);
+                } catch {
+                    // An older builder that writes no sidecar: drop any stale one
+                    // so builtCycle() falls back to mtime instead of trusting it.
+                    try { fs.rmSync(`${target}.cycle`, { force: true }); } catch { /* none */ }
+                }
+                results[key] = { ok: true, rows: check.rows, was: live[key]?.rows ?? 0,
+                                 cycle: builtCycle(file) };
                 refreshed++;
                 console.log(`[Maintenance] ${file}: ${check.rows.toLocaleString()} rows ` +
                             `(was ${(live[key]?.rows ?? 0).toLocaleString()})`);
@@ -427,24 +440,44 @@ function inspectStagedTable(stagedPath, liveRows) {
 }
 
 /**
- * Which tables predate `cycle` and so are worth rebuilding.
+ * The cycle a table on the volume was built from, or null if it cannot be told.
  *
- * Staleness is read from the mtime of the copy on the data volume - the file
- * this job would write - because the tables carry no cycle of their own (they
- * are bare JSON arrays, and wrapping them would change their shape for every
- * reader). A file written during a cycle was built from that cycle's data,
- * which is all this needs. A missing or unreadable one counts as stale, so an
- * absent table is fetched rather than left to the image copy forever.
+ * Read from the `.cycle` file each builder writes beside its output, because
+ * the tables are bare JSON arrays with nowhere to carry it and wrapping them
+ * would change their shape for every reader.
+ *
+ * Falls back to mtime, which is what this used to rely on alone - and which is
+ * wrong in one case that matters: mtime is when a file was *written*, not what
+ * is in it, so an image built after a cycle flip, from committed tables
+ * belonging to the previous cycle, has an mtime inside the new cycle and reads
+ * as current. The tables would then sit a cycle behind until the 28-day timer
+ * came round. The fallback stays for volumes seeded before sidecars existed,
+ * where mtime is still the best guess available.
+ */
+function builtCycle(file) {
+    const sidecar = path.join(DATA_DIR, `${file}.cycle`);
+    try {
+        const recorded = fs.readFileSync(sidecar, 'utf8').trim();
+        if (/^\d{4}-\d{2}-\d{2}$/.test(recorded)) return recorded;
+        console.warn(`[Maintenance] ignoring unreadable cycle in ${sidecar}`);
+    } catch { /* no sidecar: fall through to mtime */ }
+
+    try {
+        return currentNasrCycle(new Date(fs.statSync(path.join(DATA_DIR, file)).mtimeMs));
+    } catch {
+        return null;   // no table at all
+    }
+}
+
+/**
+ * Which tables predate `cycle` and so are worth rebuilding. A table whose cycle
+ * cannot be told at all counts as stale, so an absent one is fetched rather
+ * than left to the image copy forever.
  */
 function staleTables(cycle) {
     return FREQUENCY_TABLES.filter(t => {
-        let built;
-        try {
-            built = currentNasrCycle(new Date(fs.statSync(path.join(DATA_DIR, t.file)).mtimeMs));
-        } catch {
-            return true;
-        }
-        return built < cycle;
+        const built = builtCycle(t.file);
+        return built == null || built < cycle;
     });
 }
 
@@ -523,9 +556,16 @@ export function maintenanceState() {
         ...state,
         rebuilding,
         refreshingFrequencies,
-        // What is actually being served, and from which copy. A zero row count
-        // here is the symptom of a table that never seeded or never refreshed.
-        frequencyTables: frequencyTables(),
+        // What is actually being served, from which copy, and which NASR cycle it
+        // was built from. A zero row count here is the symptom of a table that
+        // never seeded or never refreshed; a builtCycle behind nasrCycle is one
+        // the refresh has not caught up with yet.
+        frequencyTables: Object.fromEntries(
+            Object.entries(frequencyTables()).map(([k, v]) => {
+                const file = FREQUENCY_TABLES.find(t => t.key === k)?.file;
+                return [k, { ...v, builtCycle: file ? builtCycle(file) : null }];
+            })
+        ),
         nasrCycle: currentNasrCycle(),
         config: {
             pruneIntervalMinutes: PRUNE_INTERVAL_MIN,

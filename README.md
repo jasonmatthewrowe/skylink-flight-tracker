@@ -353,6 +353,16 @@ download off the startup path) if they predate the current cycle. Set
 `NASR_REFRESH_INTERVAL_HOURS=0` to disable the refresh entirely and serve
 whatever is on the volume.
 
+Which cycle a table holds is recorded in a `.cycle` file beside it, written by
+the builder and seeded with the table. The tables are bare JSON arrays with
+nowhere to carry it, and the obvious substitute — the file's mtime — is wrong in
+the case that matters: mtime is when a file was *written*, not what is in it, so
+an image built after a cycle flip from committed tables belonging to the
+previous cycle reads as current and would sit a cycle behind until the 28-day
+timer came round. A volume seeded before sidecars existed still falls back to
+mtime, which is the best guess available there. `/api/health` reports each
+table's `builtCycle` next to the `nasrCycle` in force.
+
 ### Staying connected
 
 The feed is supervised, because a container is expected to run for months and

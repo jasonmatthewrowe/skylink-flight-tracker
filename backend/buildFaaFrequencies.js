@@ -115,6 +115,12 @@ const main = async () => {
     });
 
     fs.writeFileSync(OUT, JSON.stringify(out));
+    // Record which cycle this table was built from, beside the table itself.
+    // The table is a bare JSON array with nowhere to put it, and the scheduled
+    // refresh cannot infer it: a file's mtime is when it was *written*, not the
+    // cycle it holds, so an image built after a cycle flip from older committed
+    // tables looks current when it is not. See staleTables() in maintenance.js.
+    fs.writeFileSync(`${OUT}.cycle`, `${CYCLE}\n`);
     console.log(`AFF1 sites with coords : ${sites.size}`);
     console.log(`civil VHF frequencies  : ${out.length}`);
     console.log(`geolocated             : ${located} (${Math.round(located / out.length * 100)}%)`);

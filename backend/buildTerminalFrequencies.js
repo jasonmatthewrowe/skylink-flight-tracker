@@ -178,6 +178,10 @@ function commit(out) {
     const staged = `${OUT}.new`;
     fs.writeFileSync(staged, JSON.stringify(out));
     fs.renameSync(staged, OUT);
+    // Which cycle this table holds, beside the table. A bare JSON array has
+    // nowhere to carry it, and mtime records when a file was written rather
+    // than what is in it. See staleTables() in maintenance.js.
+    fs.writeFileSync(`${OUT}.cycle`, `${CYCLE}\n`);
     console.log(`-> ${OUT}${live ? ` (was ${live} rows)` : ''}`);
 }
 main().catch(e => { console.error(e.message); process.exit(1); });
