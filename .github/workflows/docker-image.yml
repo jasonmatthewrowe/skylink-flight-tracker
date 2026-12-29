@@ -123,15 +123,22 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          # buildx attaches a provenance attestation by default, which makes
-          # even this single-platform build publish an OCI image index: the
-          # linux/amd64 image plus an unknown/unknown attestation entry.
-          # Unraid's update check cannot resolve a digest from that and shows
-          # the container as "not available" rather than offering Force Update.
-          # Nothing here consumes the attestation, so publish a plain manifest.
+          # Publish the old Docker manifest format, which is what every client
+          # understands. Two buildx defaults get in the way of that, and both
+          # broke Unraid's update check, which reported the container as "not
+          # available" instead of offering Force Update:
+          #
+          #   provenance        attaches an attestation, which turns even this
+          #                     single-platform build into an OCI image index
+          #                     of the linux/amd64 image plus an unknown/unknown
+          #                     entry that a digest cannot be resolved from.
+          #   oci-mediatypes    publishes OCI media types rather than Docker's.
+          #
+          # Nothing here consumes an attestation or needs OCI, so turn both off.
+          # outputs replaces push: true, because the option lives on the output.
           provenance: false
+          outputs: type=registry,oci-mediatypes=false
