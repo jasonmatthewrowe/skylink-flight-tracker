@@ -517,7 +517,7 @@ export const TRACON_FREQUENCIES = {
   KCLE: { approach: '124.000', departure: '135.875', tower: '124.700', name: 'Cleveland Hopkins' },
   KCVG: { approach: '119.150', departure: '125.125', tower: '118.500', name: 'Cincinnati/N Kentucky' },
   KDSM: { approach: '124.000', departure: '124.000', tower: '118.100', name: 'Des Moines International' },
-  KOMAHA: { approach: '124.000', departure: '124.000', tower: '118.500', name: 'Omaha Eppley' },
+  KOMA: { approach: '124.000', departure: '124.000', tower: '118.500', name: 'Omaha Eppley' },
   KABQ: { approach: '124.300', departure: '124.900', tower: '118.300', name: 'Albuquerque International' },
   KDEN: { approach: '124.300', departure: '125.000', tower: '118.300', name: 'Denver International' },
 

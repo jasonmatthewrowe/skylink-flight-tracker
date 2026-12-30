@@ -124,50 +124,96 @@ export default function LiveRouteDashboard({ data, sectorHistory, countdown, fet
               <p style={{ margin: '0 0 12px 0' }}><strong>Active Sector:</strong> Oceanic / Uncharted</p>
             )}
 
-            {/* TRACON frequencies during departure/arrival phases */}
-            {atc.traconInfo && (atc.traconInfo.origin || atc.traconInfo.destination) && (
-              <div style={{ background: 'rgba(16,185,129,0.07)', border: '1px solid rgba(16,185,129,0.25)', borderRadius: '6px', padding: '12px', marginTop: '10px' }}>
-                <p style={{ margin: '0 0 10px 0', fontSize: '0.85rem', color: '#10b981', fontWeight: 'bold' }}>
-                  📡 {atc.phase} — Radio Frequencies
-                </p>
-                <div style={{ display: 'grid', gridTemplateColumns: atc.traconInfo.origin && atc.traconInfo.destination ? '1fr 1fr' : '1fr', gap: '12px' }}>
-                  {atc.traconInfo.origin && (
-                    <div>
-                      <p style={{ margin: '0 0 6px 0', fontSize: '0.75rem', color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                        Departure ({flight.origin})
-                      </p>
-                      {[
-                        { label: 'Tower', freq: atc.traconInfo.origin.tower },
-                        { label: 'Departure', freq: atc.traconInfo.origin.departure },
-                        { label: 'Approach', freq: atc.traconInfo.origin.approach },
-                      ].map(({ label, freq }) => (
-                        <div key={label} style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
-                          <span style={{ fontSize: '0.8rem', color: '#9ca3af' }}>{label}</span>
-                          <span style={{ fontFamily: 'monospace', fontSize: '0.85rem', color: '#fbbf24', fontWeight: 'bold' }}>{freq} MHz</span>
+            {/* Terminal frequencies, leading with the end of the route the
+                aircraft is actually at. Showing both without saying which is
+                which is how a flight on short final at Omaha came to be
+                captioned with its departure airport's frequencies. */}
+            {atc.traconInfo && (atc.traconInfo.origin || atc.traconInfo.destination) && (() => {
+              const relevant = atc.traconInfo.relevant;
+              const sides = [
+                atc.traconInfo.origin && {
+                  key: 'origin',
+                  caption: `Departure (${flight.origin})`,
+                  data: atc.traconInfo.origin,
+                  order: ['Tower', 'Departure', 'Approach'],
+                },
+                atc.traconInfo.destination && {
+                  key: 'destination',
+                  caption: `Arrival (${flight.destination})`,
+                  data: atc.traconInfo.destination,
+                  order: ['Approach', 'Tower', 'Departure'],
+                },
+              ].filter(Boolean);
+
+              // NASR has no tower frequency for most airports, so a row with
+              // nothing in it is normal and must not render as "null MHz".
+              const field = { Tower: 'tower', Departure: 'departure', Approach: 'approach' };
+              for (const side of sides) {
+                side.rows = side.order
+                  .map((label) => ({
+                    label,
+                    freq: side.data[field[label]],
+                    // NASR is the FAA's published data; the curated table is a
+                    // hand-entered fallback that differs from NASR on dozens of
+                    // fields. Tower only ever comes from the latter, so the two
+                    // must not be shown as equally trustworthy.
+                    curated: side.data.source?.[field[label]] === 'curated',
+                  }))
+                  .filter((r) => r.freq != null && r.freq !== '');
+              }
+              const shown = sides.filter((side) => side.rows.length > 0);
+              if (!shown.length) return null;
+
+              // The nearer airport first, so the useful one is read first.
+              shown.sort((a, b) => (b.key === relevant) - (a.key === relevant));
+
+              return (
+                <div style={{ background: 'rgba(16,185,129,0.07)', border: '1px solid rgba(16,185,129,0.25)', borderRadius: '6px', padding: '12px', marginTop: '10px' }}>
+                  <p style={{ margin: '0 0 10px 0', fontSize: '0.85rem', color: '#10b981', fontWeight: 'bold' }}>
+                    📡 {atc.phase} — Radio Frequencies
+                  </p>
+                  <div style={{ display: 'grid', gridTemplateColumns: shown.length > 1 ? '1fr 1fr' : '1fr', gap: '12px' }}>
+                    {shown.map((side) => {
+                      const isHere = side.key === relevant;
+                      return (
+                        <div key={side.key} style={{
+                          opacity: relevant && !isHere ? 0.55 : 1,
+                          border: isHere ? '1px solid rgba(16,185,129,0.45)' : '1px solid transparent',
+                          borderRadius: '4px',
+                          padding: isHere ? '6px 8px' : '6px 0',
+                        }}>
+                          <p style={{ margin: '0 0 6px 0', fontSize: '0.75rem', color: isHere ? '#10b981' : '#6b7280', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                            {side.caption}
+                            {isHere && (
+                              <span style={{ marginLeft: '6px', textTransform: 'none', letterSpacing: 0 }}>
+                                — nearest{side.data.distanceNm != null ? `, ${side.data.distanceNm} nm` : ''}
+                              </span>
+                            )}
+                          </p>
+                          {side.rows.map(({ label, freq, curated }) => (
+                            <div key={label} style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                              <span style={{ fontSize: '0.8rem', color: '#9ca3af' }}>{label}</span>
+                              <span
+                                title={curated
+                                  ? 'From the built-in table, not FAA NASR data \u2014 verify before use'
+                                  : 'FAA NASR, current 28-day cycle'}
+                                style={{ fontFamily: 'monospace', fontSize: '0.85rem', color: curated ? '#9ca3af' : '#fbbf24', fontWeight: 'bold' }}>
+                                {freq} MHz{curated ? '\u202f*' : ''}
+                              </span>
+                            </div>
+                          ))}
                         </div>
-                      ))}
-                    </div>
-                  )}
-                  {atc.traconInfo.destination && (
-                    <div>
-                      <p style={{ margin: '0 0 6px 0', fontSize: '0.75rem', color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                        Arrival ({flight.destination})
-                      </p>
-                      {[
-                        { label: 'Approach', freq: atc.traconInfo.destination.approach },
-                        { label: 'Tower', freq: atc.traconInfo.destination.tower },
-                        { label: 'Departure', freq: atc.traconInfo.destination.departure },
-                      ].map(({ label, freq }) => (
-                        <div key={label} style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
-                          <span style={{ fontSize: '0.8rem', color: '#9ca3af' }}>{label}</span>
-                          <span style={{ fontFamily: 'monospace', fontSize: '0.85rem', color: '#fbbf24', fontWeight: 'bold' }}>{freq} MHz</span>
-                        </div>
-                      ))}
-                    </div>
+                      );
+                    })}
+                  </div>
+                  {shown.some((side) => side.rows.some((r) => r.curated)) && (
+                    <p style={{ margin: '8px 0 0 0', fontSize: '0.7rem', color: '#6b7280' }}>
+                      * from the built-in table, not FAA NASR data — verify before use
+                    </p>
                   )}
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Scraped feeds */}
             {atc.feeds && atc.feeds.length > 0 && (

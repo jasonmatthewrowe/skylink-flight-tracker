@@ -7,8 +7,8 @@ import * as cheerio from 'cheerio';
 import { parseSct2File } from './sct2Parser.js';
 import { startSwimConsumer, stopSwimConsumer, swimStatus, flightSectorCache, timestampCache } from './swimConsumer.js';
 import { getLiveAtcUrl } from './data/liveatcFeeds.js';
-import { getFaaFrequency, getTraconFrequency } from './data/faaFrequencies.js';
-import { candidateFrequencies, candidateFrequenciesForSector } from './data/sectorFrequency.js';
+import { getFaaFrequency } from './data/faaFrequencies.js';
+import { candidateFrequencies, candidateFrequenciesForSector, routeTerminalFrequencies } from './data/sectorFrequency.js';
 import * as sectorGeometry from './data/sectorGeometry.js';
 import { predictNextSector, graphAvailable, graphMeta } from './data/handoffGraph.js';
 import { startMaintenance, stopMaintenance, maintenanceState, rebuildArtifacts } from './maintenance.js';
@@ -208,12 +208,11 @@ app.get('/api/track', async (req, res) => {
             } else {
                 phase = 'Transitioning (Climb/Descent)';
             }
-            // Determine if closer to origin or destination to pick the right TRACON
-            // Simple heuristic: if we have both, check which airport's TRACON we need
-            // For now surface both so the user can identify the relevant one
-            const originTracon = origin ? getTraconFrequency('K' + origin) || getTraconFrequency(origin) : null;
-            const destTracon = destination ? getTraconFrequency('K' + destination) || getTraconFrequency(destination) : null;
-            traconInfo = { origin: originTracon, destination: destTracon };
+            // Terminal frequencies for both ends of the route, and which
+            // end the aircraft is at. See routeTerminalFrequencies().
+            traconInfo = routeTerminalFrequencies({
+                origin, destination, lat: latitude, lon: longitude
+            });
         }
 
         const matchedLiveAtcUrl = getLiveAtcUrl(
