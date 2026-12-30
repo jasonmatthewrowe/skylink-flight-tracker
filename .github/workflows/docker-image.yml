@@ -55,12 +55,6 @@ jobs:
             type=sha,format=short
             type=raw,value=latest,enable={{is_default_branch}}
 
-      # Static checks on the frequency tables. A mistyped airport key is
-      # invisible at runtime - the lookup just returns null and the UI renders
-      # a tidy panel of the wrong airport - so it has to be caught here.
-      - name: Check frequency tables
-        run: node backend/checkFrequencyTables.js
-
       # Build to a local image first so the smoke test runs on the exact
       # artifact that gets pushed, not on a rebuild of it.
       - name: Build
@@ -71,6 +65,14 @@ jobs:
           tags: skylink:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Static checks on the frequency tables. A mistyped airport key is
+      # invisible at runtime - the lookup returns null and the UI renders a
+      # tidy panel of the wrong airport - so it has to be caught here. Run
+      # inside the image: the runner has no node_modules, and this way the
+      # check reads the tables that actually ship.
+      - name: Check frequency tables
+        run: docker run --rm --entrypoint node skylink:ci /app/checkFrequencyTables.js
 
       - name: Smoke test
         run: |
